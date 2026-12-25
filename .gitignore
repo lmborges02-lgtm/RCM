@@ -27,3 +27,7 @@ dist/
 *.zip
 .DS_Store
 Thumbs.db
+
+# Perfis locais da central
+session-profiles.json
+session-profiles.tmp

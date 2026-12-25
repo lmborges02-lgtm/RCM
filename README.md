@@ -23,6 +23,30 @@ A interface é inspirada no Ragnarok, com tons de pergaminho, detalhes dourados 
 - Envia avisos pelo Discord com webhook local e sem repetir o contador de tempo.
 - Limita tentativas consecutivas e impede que duas instâncias do monitor atuem juntas na mesma sessão do Windows.
 
+## Central de sessões
+
+A aba **Central de sessões** reúne perfis locais de clients e consoles. Use **Novo perfil** para escolher o tipo, o executável, os argumentos e a pasta de trabalho. A pasta é opcional e, por padrão, usa a pasta do executável quando disponível.
+
+- Para um CMD integrado, mantenha o executável padrão do novo perfil e os argumentos `/D /Q /K`.
+- Para OpenKore, crie um perfil Console com o executável usado pela sua instalação. Se usar Perl, indique `perl.exe` e informe o script nos argumentos, com a pasta do OpenKore como pasta de trabalho.
+- Para um client, selecione o executável ou um atalho `.lnk` que aponte para um executável. A central tenta incorporar a janela do processo iniciado. **Soltar janela** devolve a janela à área de trabalho e permite incorporá-la novamente.
+- **Importar clients monitorados** cria perfis a partir da lista da aba Clientes. Os perfis são independentes da configuração de reinício. Se o monitor estiver ativo, ele pode abrir ou reiniciar esses mesmos clients. Evite abrir duas vezes a mesma instância.
+- **Encerrar sessão** encerra o processo iniciado pela central após confirmação. Ao fechar o RO Monitor com sessões abertas, será solicitada confirmação para encerrá-las.
+
+### Reduzir a renderização em segundo plano
+
+Em cada perfil, a opção **Minimizar client em segundo plano para reduzir renderização** vem habilitada por padrão. Ao trocar de aba ou minimizar o RO Monitor, a central solta a janela incorporada e a minimiza pelo Windows. Ao retornar à sessão, tenta restaurá-la e incorporá-la novamente.
+
+Em **Editar perfil**, escolha também 50%, 75% ou 100% para o tamanho da janela incorporada. Novos perfis de client começam em 75%. A central redimensiona a janela real. A redução da resolução de renderização depende de o jogo adaptar seu buffer ao tamanho da janela.
+
+O botão **Alternar modo econômico** também permite minimizar o client selecionado enquanto a própria aba permanece aberta. Clique novamente para tentar restaurar a janela.
+
+O efeito sobre GPU e CPU depende do client e do modo gráfico. Alguns jogos continuam renderizando mesmo minimizados. A central não altera o FPS interno nem os arquivos do jogo. Para reduzir o consumo também na aba ativa, use as opções gráficas e o limite de FPS disponíveis no próprio client. A detecção visual do monitor pode ficar suspensa enquanto a janela estiver minimizada.
+
+Os perfis ficam em `session-profiles.json`, na pasta do programa. Argumentos são armazenados em texto simples. Evite incluir senhas.
+
+A incorporação depende do tipo de janela e das permissões do Windows. Clients em tela cheia exclusiva, launchers que criam outro processo, diferenças de elevação ou de DPI podem impedir a incorporação. Nesse caso, a janela pode permanecer externa. O console usa entrada e saída por pipes e funciona por linhas. Programas que exigem um terminal interativo completo, sequências ANSI ou entrada por tecla podem ter limitações. Encerrar o processo principal não garante o encerramento de subprocessos criados por ele.
+
 ## Começar
 
 Requer **Windows**, **Python 3 com tkinter** e **Windows PowerShell 5.1** (`powershell.exe`). A versão de desenvolvimento foi testada com Python 3.11. Não há dependências Python externas em tempo de execução.

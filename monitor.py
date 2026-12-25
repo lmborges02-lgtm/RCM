@@ -15,6 +15,7 @@ from tkinter import ttk, filedialog, messagebox
 from discord_notifications import DiscordNotifier, notification_state
 from openkore_status import read_status
 from kafra_watch import KafraTab
+from session_center import SessionCenter
 
 BASE = Path(__file__).resolve().parent
 CONFIG = BASE / 'config.json'
@@ -58,7 +59,7 @@ def resolve(path):
         raise ValueError('Selecione um atalho .lnk ou um executável .exe.')
     data = powershell("[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); "
                       "$s=(New-Object -ComObject WScript.Shell).CreateShortcut(" + quote(path) +
-                      "); @{Target=$s.TargetPath; Arguments=$s.Arguments} | ConvertTo-Json -Compress")
+                      "); @{Target=$s.TargetPath; Arguments=$s.Arguments; WorkingDirectory=$s.WorkingDirectory} | ConvertTo-Json -Compress")
     if Path(data['Target']).suffix.lower() != '.exe' or not Path(data['Target']).is_file():
         raise ValueError('Nesta versão, o atalho precisa apontar diretamente para um .exe existente.')
     return data
@@ -317,7 +318,7 @@ class App:
         capture_hint = ttk.Label(frame, text='Para detectar congelamento, valide uma região com movimento contínuo em “Testar captura”.',
                                  style='Muted.TLabel', wraplength=940)
         capture_hint.grid(row=4, column=0, sticky='w')
-        client_only = [overview, settings_row, capture_hint]
+        client_only = [overview, actions, settings_row, capture_hint]
         if not self.is_admin:
             admin_hint = ttk.Label(frame, text='Parâmetros sem acesso? Reabra usando “Iniciar como administrador.cmd”.',
                                    style='Muted.TLabel')
@@ -325,6 +326,9 @@ class App:
             client_only.append(admin_hint)
         self.tabs.add(KafraTab(self.tabs, BASE), text='Kafra Watch', underline=0)
         self.tabs.insert(1, self.tabs.tabs()[-1])
+        self.session_center = SessionCenter(self.tabs, BASE, resolve, argv, self.items)
+        self.tabs.add(self.session_center, text='Central de sessões')
+        self.tabs.insert(1, self.session_center)
         def update_section(_event):
             show = self.tabs.select() == str(clients_panel)
             for widget in client_only:
@@ -599,6 +603,7 @@ class App:
         self.phase.configure(text='PAUSANDO…', bg='#29454C', fg='#E4EFF1')
 
     def close(self):
+        if not self.session_center.shutdown(): return
         self.stop.set(); self.discord.close(); self.root.destroy()
 
     def run(self):

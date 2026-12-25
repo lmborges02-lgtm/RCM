@@ -1,0 +1,463 @@
+"""Central de perfis e sessões locais para Windows."""
+import codecs
+import ctypes as C
+from ctypes import wintypes as W
+import json
+import os
+from pathlib import Path
+import queue
+import subprocess
+import threading
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+import uuid
+
+
+def load_profiles(path):
+    if not path.exists():
+        return []
+    data = json.loads(path.read_text(encoding='utf-8-sig'))
+    if not isinstance(data, list) or any(not isinstance(p, dict) or
+            not all(isinstance(p.get(k), str) for k in ('id', 'name', 'kind', 'exe', 'args', 'cwd'))
+            or p['kind'] not in ('client', 'console') for p in data):
+        raise ValueError('Arquivo de perfis inválido. Preserve o arquivo antes de corrigi-lo.')
+    if len({p['id'] for p in data}) != len(data):
+        raise ValueError('Há identificadores de perfil repetidos.')
+    return data
+
+
+def save_profiles(path, profiles):
+    temp = path.with_suffix('.tmp')
+    temp.write_text(json.dumps(profiles, ensure_ascii=False, indent=2), encoding='utf-8')
+    temp.replace(path)
+
+
+def new_profile(kind='console'):
+    return dict(id=str(uuid.uuid4()), name='Console CMD' if kind == 'console' else 'Novo client',
+                kind=kind, minimize_background=True, render_scale=75 if kind == 'client' else 100, exe=os.environ.get('COMSPEC', 'cmd.exe') if kind == 'console' else '',
+                args='/D /Q /K' if kind == 'console' else '', cwd='')
+
+
+class WindowHost:
+    """Hospeda apenas janelas pertencentes ao processo iniciado pela central."""
+    def __init__(self):
+        self.user = C.WinDLL('user32', use_last_error=True)
+        u = self.user
+        self.callback = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+        u.EnumWindows.argtypes = [self.callback, W.LPARAM]
+        u.GetWindowThreadProcessId.argtypes = [W.HWND, C.POINTER(W.DWORD)]
+        u.IsWindowVisible.argtypes = [W.HWND]
+        u.IsWindow.argtypes = [W.HWND]
+        u.GetWindow.argtypes = [W.HWND, W.UINT]; u.GetWindow.restype = W.HWND
+        u.GetWindowRect.argtypes = [W.HWND, C.POINTER(W.RECT)]
+        u.GetParent.argtypes = [W.HWND]; u.GetParent.restype = W.HWND
+        u.SetParent.argtypes = [W.HWND, W.HWND]; u.SetParent.restype = W.HWND
+        self.get_style = getattr(u, 'GetWindowLongPtrW', u.GetWindowLongW)
+        self.set_style = getattr(u, 'SetWindowLongPtrW', u.SetWindowLongW)
+        self.get_style.argtypes = [W.HWND, C.c_int]; self.get_style.restype = C.c_ssize_t
+        self.set_style.argtypes = [W.HWND, C.c_int, C.c_ssize_t]; self.set_style.restype = C.c_ssize_t
+        u.SetWindowPos.argtypes = [W.HWND, W.HWND, C.c_int, C.c_int, C.c_int, C.c_int, W.UINT]
+        u.ShowWindow.argtypes = [W.HWND, C.c_int]
+
+    def find(self, pid):
+        found = []
+        u = self.user
+        def visit(hwnd, _):
+            owner = W.DWORD()
+            u.GetWindowThreadProcessId(hwnd, C.byref(owner))
+            if owner.value == pid and u.IsWindowVisible(hwnd) and not u.GetWindow(hwnd, 4):
+                rect = W.RECT()
+                if u.GetWindowRect(hwnd, C.byref(rect)):
+                    area = (rect.right - rect.left) * (rect.bottom - rect.top)
+                    if area > 0: found.append((area, hwnd))
+            return True
+        u.EnumWindows(self.callback(visit), 0)
+        return max(found)[1] if found else None
+
+    def attach(self, hwnd, parent):
+        u = self.user
+        style = self.get_style(hwnd, -16)
+        old_parent = u.GetParent(hwnd)
+        rect = W.RECT()
+        u.GetWindowRect(hwnd, C.byref(rect))
+        new_style = (style & ~(0x80000000 | 0x00C00000 | 0x00040000)) | 0x40000000
+        C.set_last_error(0)
+        result = self.set_style(hwnd, -16, new_style)
+        if result == 0 and C.get_last_error():
+            raise OSError(C.get_last_error(), 'Não foi possível alterar a janela.')
+        C.set_last_error(0)
+        result = u.SetParent(hwnd, parent)
+        if not result and C.get_last_error():
+            err = C.get_last_error()
+            self.set_style(hwnd, -16, style)
+            raise OSError(err, 'O Windows recusou incorporar a janela.')
+        return (hwnd, old_parent, style, rect.left, rect.top, rect.right-rect.left, rect.bottom-rect.top)
+
+    def resize(self, hwnd, width, height, x=0, y=0):
+        if self.user.IsWindow(hwnd):
+            self.user.SetWindowPos(hwnd, None, x, y, max(1, width), max(1, height), 0x0014 | 0x0020)
+
+    def detach(self, saved):
+        hwnd, parent, style, x, y, width, height = saved
+        if self.user.IsWindow(hwnd):
+            self.user.SetParent(hwnd, parent)
+            self.set_style(hwnd, -16, style)
+            self.user.SetWindowPos(hwnd, None, x, y, width, height, 0x0014 | 0x0020)
+
+
+class SessionCenter(ttk.Frame):
+    def __init__(self, parent, base, resolve_shortcut, split_args, monitor_items):
+        super().__init__(parent, padding=16)
+        self.path = Path(base) / 'session-profiles.json'
+        self.resolve_shortcut = resolve_shortcut
+        self.split_args = split_args
+        self.monitor_items = monitor_items
+        self.sessions = {}
+        self.events = queue.Queue()
+        self.host = WindowHost()
+        self.closed = False
+        self.load_error = None
+        try:
+            self.profiles = load_profiles(self.path)
+        except (ValueError, OSError) as exc:
+            self.profiles = []
+            self.load_error = str(exc)
+        self.columnconfigure(1, weight=1)
+        self.rowconfigure(1, weight=1)
+        ttk.Label(self, text='Central de sessões', style='Section.TLabel').grid(row=0, column=0, columnspan=2, sticky='w', pady=(0, 12))
+        sidebar = ttk.Frame(self, width=245)
+        sidebar.grid(row=1, column=0, sticky='ns', padx=(0, 14))
+        ttk.Label(sidebar, text='Perfis locais').pack(anchor='w', pady=(0, 6))
+        self.listbox = tk.Listbox(sidebar, width=28, height=12, exportselection=False,
+                                  font=('Segoe UI', 10), activestyle='none')
+        self.listbox.pack(fill='both', expand=True)
+        self.listbox.bind('<Double-1>', lambda _: self.launch())
+        for label, action in [('Abrir sessão', self.launch), ('Novo perfil', self.edit),
+                              ('Editar perfil', lambda: self.edit(True)), ('Excluir perfil', self.delete),
+                              ('Importar clients monitorados', self.import_clients)]:
+            ttk.Button(sidebar, text=label, command=action).pack(fill='x', pady=(5, 0))
+        right = ttk.Frame(self)
+        right.grid(row=1, column=1, sticky='nsew')
+        right.columnconfigure(0, weight=1); right.rowconfigure(1, weight=1)
+        bar = ttk.Frame(right); bar.grid(row=0, column=0, sticky='ew', pady=(0, 8))
+        ttk.Button(bar, text='Alternar modo econômico', command=self.economy_selected).pack(side='left')
+        ttk.Button(bar, text='Soltar janela', command=self.detach_selected).pack(side='left', padx=6)
+        ttk.Button(bar, text='Encerrar sessão', command=self.stop_selected).pack(side='left', padx=6)
+        self.tabs = ttk.Notebook(right)
+        self.tabs.grid(row=1, column=0, sticky='nsew')
+        self.hint = ttk.Label(right, text='Abra um perfil para iniciar uma sessão.', wraplength=550)
+        self.hint.grid(row=2, column=0, sticky='w', pady=(8, 0))
+        self.refresh()
+        if self.load_error:
+            self.after(300, lambda: messagebox.showerror('Perfis', self.load_error, parent=self))
+        self.after(150, self.tick)
+
+    def refresh(self):
+        self.listbox.delete(0, 'end')
+        for p in self.profiles:
+            session = self.sessions.get(p['id'])
+            running = session and session['proc'].poll() is None
+            mark = '●' if running else '○'
+            self.listbox.insert('end', f"{mark} {p['name']} · {'Client' if p['kind'] == 'client' else 'Console'}")
+
+    def selected(self):
+        sel = self.listbox.curselection()
+        return self.profiles[sel[0]] if sel else None
+
+    def persist(self, profiles):
+        if self.load_error:
+            messagebox.showerror('Perfis', 'Corrija session-profiles.json antes de salvar.', parent=self)
+            return False
+        try: save_profiles(self.path, profiles)
+        except OSError as exc:
+            messagebox.showerror('Perfis', str(exc), parent=self); return False
+        self.profiles = profiles
+        self.refresh()
+        return True
+
+    def edit(self, existing=False):
+        p = self.selected() if existing else new_profile()
+        if p is None: return
+        if existing and p['id'] in self.sessions:
+            messagebox.showinfo('Perfil', 'Encerre a sessão antes de editar o perfil.', parent=self); return
+        dialog = tk.Toplevel(self)
+        dialog.title('Editar perfil' if existing else 'Novo perfil')
+        dialog.transient(self.winfo_toplevel()); dialog.grab_set()
+        panel = ttk.Frame(dialog, padding=18); panel.pack(fill='both', expand=True)
+        panel.columnconfigure(1, weight=1)
+        fields = {k: tk.StringVar(value=p[k]) for k in ('name', 'kind', 'exe', 'args', 'cwd')}
+        fields['kind'].set('Client' if p['kind'] == 'client' else 'Console')
+        for row, (key, label) in enumerate([('name', 'Nome'), ('kind', 'Tipo'), ('exe', 'Executável ou atalho'),
+                                            ('args', 'Argumentos'), ('cwd', 'Pasta de trabalho')]):
+            ttk.Label(panel, text=label).grid(row=row, column=0, sticky='w', padx=(0, 10), pady=6)
+            if key == 'kind':
+                ttk.Combobox(panel, textvariable=fields[key], values=('Client', 'Console'),
+                             state='readonly', width=42).grid(row=row, column=1, sticky='ew')
+            else:
+                ttk.Entry(panel, textvariable=fields[key], width=45).grid(row=row, column=1, sticky='ew')
+        def browse_exe():
+            path = filedialog.askopenfilename(parent=dialog, filetypes=[('Executáveis e atalhos', '*.exe *.lnk'), ('Todos', '*.*')])
+            if path: fields['exe'].set(path)
+        def browse_cwd():
+            path = filedialog.askdirectory(parent=dialog)
+            if path: fields['cwd'].set(path)
+        ttk.Button(panel, text='Procurar', command=browse_exe).grid(row=2, column=2, padx=(8, 0))
+        ttk.Button(panel, text='Procurar', command=browse_cwd).grid(row=4, column=2, padx=(8, 0))
+        ttk.Label(panel, text='Para OpenKore, informe o executável ou perl.exe e o script nos argumentos.\nArgumentos são salvos em texto simples.', wraplength=490).grid(row=5, column=0, columnspan=3, sticky='w', pady=10)
+        minimize = tk.BooleanVar(value=p.get('minimize_background', True))
+        ttk.Checkbutton(panel, text='Minimizar client em segundo plano para reduzir renderização', variable=minimize).grid(row=6, column=0, columnspan=3, sticky='w', pady=6)
+        scale = tk.StringVar(value=str(p.get('render_scale', 100)))
+        ttk.Label(panel, text='Tamanho da janela incorporada (%)').grid(row=7, column=0, sticky='w')
+        ttk.Combobox(panel, textvariable=scale, values=('50', '75', '100'), state='readonly', width=8).grid(row=7, column=1, sticky='w')
+        if not existing:
+            fields['kind'].trace_add('write', lambda *_: scale.set('75' if fields['kind'].get() == 'Client' else '100'))
+        def save():
+            q = {k: v.get().strip() for k, v in fields.items()}
+            q['kind'] = 'client' if q['kind'] == 'Client' else 'console'
+            q['id'] = p['id']
+            q['minimize_background'] = minimize.get()
+            q['render_scale'] = int(scale.get())
+            if not q['name'] or not q['exe']:
+                messagebox.showerror('Perfil', 'Informe nome e executável.', parent=dialog); return
+            if q['cwd'] and not Path(q['cwd']).is_dir():
+                messagebox.showerror('Perfil', 'Pasta de trabalho não encontrada.', parent=dialog); return
+            updated = [q if item['id'] == q['id'] else item for item in self.profiles] if existing else self.profiles + [q]
+            if self.persist(updated): dialog.destroy()
+        ttk.Button(panel, text='Salvar', command=save).grid(row=8, column=2, sticky='e')
+        dialog.bind('<Escape>', lambda _: dialog.destroy())
+
+    def delete(self):
+        p = self.selected()
+        if not p: return
+        if p['id'] in self.sessions:
+            messagebox.showinfo('Perfil', 'Encerre a sessão antes de excluir o perfil.', parent=self); return
+        if messagebox.askyesno('Excluir perfil', f"Excluir {p['name']}?", parent=self):
+            self.persist([q for q in self.profiles if q['id'] != p['id']])
+
+    def import_clients(self):
+        additions = []
+        for item in self.monitor_items:
+            if any(p['exe'] == item['path'] for p in self.profiles + additions): continue
+            p = new_profile('client')
+            p.update(name=item['name'], exe=item['path'])
+            additions.append(p)
+        if additions:
+            if self.persist(self.profiles + additions):
+                self.hint.configure(text=f'{len(additions)} perfil(is) importado(s).')
+        else: self.hint.configure(text='Nenhum client novo para importar.')
+
+    def launch(self):
+        p = self.selected()
+        if not p: return
+        ident = p['id']
+        if ident in self.sessions:
+            self.tabs.select(self.sessions[ident]['page']); return
+        try:
+            exe = p['exe']
+            args = p['args']
+            shortcut_cwd = ''
+            if Path(exe).suffix.lower() == '.lnk':
+                target = self.resolve_shortcut(exe)
+                exe = target['Target']
+                shortcut_cwd = target.get('WorkingDirectory') or ''
+                args = (target['Arguments'] + ' ' + args).strip()
+            argv = [exe] + self.split_args('dummy.exe ' + args)[1:]
+            cwd = p['cwd'] or shortcut_cwd or (str(Path(exe).resolve().parent) if Path(exe).is_file() else None)
+            if p['kind'] == 'console':
+                proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW, bufsize=0)
+            else:
+                proc = subprocess.Popen(argv, cwd=cwd)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('Falha ao abrir', str(exc), parent=self); return
+        page = ttk.Frame(self.tabs)
+        self.tabs.add(page, text=p['name']); self.tabs.select(page)
+        s = dict(proc=proc, page=page, kind=p['kind'], saved=None, detached=False, background_hwnd=None, economy=False, render_scale=p.get('render_scale', 100), minimize_background=p.get('minimize_background', True))
+        self.sessions[ident] = s
+        if p['kind'] == 'console':
+            page.columnconfigure(0, weight=1); page.rowconfigure(0, weight=1)
+            output = tk.Text(page, bg='#132329', fg='#E5F1F2', insertbackground='white',
+                             font=('Consolas', 11), wrap='word', state='disabled')
+            output.grid(row=0, column=0, sticky='nsew')
+            scroll = ttk.Scrollbar(page, command=output.yview)
+            scroll.grid(row=0, column=1, sticky='ns'); output.configure(yscrollcommand=scroll.set)
+            entry = ttk.Entry(page, font=('Consolas', 11))
+            entry.grid(row=1, column=0, sticky='ew', pady=(5, 0))
+            s.update(output=output, entry=entry, history=[], cursor=0)
+            def send(_=None):
+                line = entry.get()
+                if proc.poll() is not None: return
+                try:
+                    proc.stdin.write((line + '\r\n').encode(self.encoding(), errors='replace')); proc.stdin.flush()
+                except (OSError, ValueError): return
+                entry.delete(0, 'end')
+                if line: s['history'].append(line)
+                s['cursor'] = len(s['history'])
+            def history(direction):
+                s['cursor'] = max(0, min(len(s['history']), s['cursor'] + direction))
+                entry.delete(0, 'end')
+                if s['cursor'] < len(s['history']): entry.insert(0, s['history'][s['cursor']])
+                return 'break'
+            entry.bind('<Return>', send)
+            entry.bind('<Up>', lambda _: history(-1)); entry.bind('<Down>', lambda _: history(1))
+            threading.Thread(target=self.read_console, args=(ident, proc), daemon=True).start()
+            entry.focus_set()
+        else:
+            container = tk.Frame(page, bg='#142E34', width=400, height=250)
+            container.pack(fill='both', expand=True)
+            container.pack_propagate(False)
+            label = tk.Label(container, text='Aguardando a janela do client…', bg='#142E34', fg='white')
+            label.place(relx=.5, rely=.5, anchor='center')
+            s.update(container=container, label=label)
+        self.refresh()
+        self.hint.configure(text=f"Sessão iniciada · PID {proc.pid}")
+
+    @staticmethod
+    def encoding():
+        return 'cp' + str(C.WinDLL('kernel32').GetOEMCP())
+
+    def read_console(self, ident, proc):
+        decoder = codecs.getincrementaldecoder(self.encoding())(errors='replace')
+        try:
+            while True:
+                data = os.read(proc.stdout.fileno(), 4096)
+                if not data: break
+                self.events.put((ident, proc.pid, decoder.decode(data)))
+            tail = decoder.decode(b'', final=True)
+            if tail: self.events.put((ident, proc.pid, tail))
+        except (OSError, ValueError): pass
+        finally:
+            proc.stdout.close()
+
+    def tick(self):
+        if self.closed: return
+        try:
+            while True:
+                ident, pid, data = self.events.get_nowait()
+                s = self.sessions.get(ident)
+                if not s or s['proc'].pid != pid: continue
+                out = s['output']; out.configure(state='normal'); out.insert('end', data)
+                if int(out.index('end-1c').split('.')[0]) > 5000: out.delete('1.0', '1000.0')
+                out.see('end'); out.configure(state='disabled')
+        except queue.Empty: pass
+        for s in self.sessions.values():
+            proc = s['proc']
+            if proc.poll() is not None:
+                if not s.get('ended'):
+                    s['ended'] = True
+                    if s['kind'] == 'console':
+                        out = s['output']; out.configure(state='normal')
+                        out.insert('end', f'\n[Processo encerrado: {proc.returncode}]\n')
+                        out.configure(state='disabled'); s['entry'].configure(state='disabled')
+                        proc.stdin.close()
+                    else:
+                        s['saved'] = None
+                        s['background_hwnd'] = None
+                        s['label'].configure(text='Client encerrado. Use Encerrar sessão para fechar a aba.')
+                        s['label'].place(relx=.5, rely=.5, anchor='center')
+                    self.refresh()
+                continue
+            if s['kind'] != 'client' or s['detached']: continue
+            container = s['container']
+            active = (self.winfo_viewable() and self.tabs.select() == str(s['page'])
+                      and self.winfo_toplevel().state() != 'iconic')
+            if s.get('economy') or (s['minimize_background'] and not active):
+                hwnd = s.get('background_hwnd')
+                if not hwnd or not self.host.user.IsWindow(hwnd):
+                    if s['saved']:
+                        hwnd = s['saved'][0]
+                        self.host.detach(s['saved']); s['saved'] = None
+                    else:
+                        hwnd = self.host.find(proc.pid)
+                    if hwnd:
+                        self.host.user.ShowWindow(hwnd, 6)
+                        s['background_hwnd'] = hwnd
+                        s.pop('size', None)
+                        s['label'].configure(text='Client minimizado para economizar renderização.')
+                        s['label'].place(relx=.5, rely=.5, anchor='center')
+                continue
+            if s.get('background_hwnd'):
+                hwnd = s.pop('background_hwnd')
+                if self.host.user.IsWindow(hwnd):
+                    self.host.user.ShowWindow(hwnd, 9)
+                s.pop('size', None)
+            if not container.winfo_ismapped(): continue
+            if s['saved'] is None:
+                hwnd = self.host.find(proc.pid)
+                if hwnd:
+                    try:
+                        s['saved'] = self.host.attach(hwnd, container.winfo_id())
+                        s['label'].place_forget()
+                    except OSError as exc:
+                        s['detached'] = True
+                        s['label'].configure(text=f'Janela externa mantida. {exc}')
+            if s['saved']:
+                hwnd = s['saved'][0]
+                if self.host.user.IsWindow(hwnd):
+                    size = (container.winfo_width(), container.winfo_height())
+                    if size != s.get('size'):
+                        scale = s.get('render_scale', 100) / 100
+                        width, height = max(1, int(size[0] * scale)), max(1, int(size[1] * scale))
+                        self.host.resize(hwnd, width, height, (size[0] - width) // 2, (size[1] - height) // 2)
+                        s['size'] = size
+                else:
+                    s['saved'] = None; s.pop('size', None)
+        self.after(200, self.tick)
+
+    def current(self):
+        tab = self.tabs.select()
+        return next(((i, s) for i, s in self.sessions.items() if str(s['page']) == tab), (None, None))
+
+    def economy_selected(self):
+        _, s = self.current()
+        if not s or s['kind'] != 'client' or s['proc'].poll() is not None: return
+        if s['detached']:
+            self.hint.configure(text='Incorpore a janela antes de ativar o modo econômico.')
+            return
+        s['economy'] = not s.get('economy', False)
+        self.hint.configure(text='Modo econômico ativado para esta sessão.' if s['economy']
+                            else 'Modo econômico desativado para esta sessão.')
+
+    def detach_selected(self):
+        _, s = self.current()
+        if not s or s['kind'] != 'client': return
+        if s['saved']:
+            self.host.detach(s['saved']); s['saved'] = None
+            s['detached'] = True
+            s['economy'] = False
+            s['label'].configure(text='Janela solta na área de trabalho.')
+            s['label'].place(relx=.5, rely=.5, anchor='center')
+        elif s['detached'] and s['proc'].poll() is None:
+            s['detached'] = False; s.pop('size', None)
+            s['label'].configure(text='Tentando incorporar a janela…')
+        else: self.hint.configure(text='Nenhuma janela incorporada nesta sessão.')
+
+    def stop_selected(self):
+        ident, s = self.current()
+        if not s: return
+        if s['proc'].poll() is None and not messagebox.askyesno('Encerrar sessão',
+                'Encerrar o processo iniciado por esta sessão? Dados não salvos podem ser perdidos.', parent=self): return
+        self.finish(ident)
+
+    def finish(self, ident):
+        s = self.sessions[ident]
+        if s['saved']: self.host.detach(s['saved']); s['saved'] = None
+        proc = s['proc']
+        if proc.poll() is None:
+            try: proc.terminate()
+            except OSError as exc:
+                messagebox.showerror('Encerrar sessão', str(exc), parent=self); return False
+        if proc.stdin: proc.stdin.close()
+        self.tabs.forget(s['page']); s['page'].destroy()
+        del self.sessions[ident]; self.refresh()
+        return True
+
+    def shutdown(self):
+        if any(s['proc'].poll() is None for s in self.sessions.values()):
+            if not messagebox.askyesno('Fechar RO Monitor',
+                    'Há sessões abertas. Encerrar os processos iniciados pela central e fechar? Dados não salvos podem ser perdidos.', parent=self):
+                return False
+        for ident in list(self.sessions):
+            if not self.finish(ident): return False
+        self.closed = True
+        return True
