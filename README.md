@@ -33,6 +33,12 @@ A aba **Central de sessões** reúne perfis locais de clients e consoles. Use **
 - **Importar clients monitorados** cria perfis a partir da lista da aba Clientes. Os perfis são independentes da configuração de reinício. Se o monitor estiver ativo, ele pode abrir ou reiniciar esses mesmos clients. Evite abrir duas vezes a mesma instância.
 - **Encerrar sessão** encerra o processo iniciado pela central após confirmação. Ao fechar o RO Monitor com sessões abertas, será solicitada confirmação para encerrá-las.
 
+### Abrir client e GordoKore juntos
+
+Em **Editar perfil**, selecione o atalho do GordoKore e carregue a lista de perfis. Escolha o perfil correspondente ao client e salve. Ao abrir a sessão, a central inicia o GordoKore com `--profile` e abre o client associado. O botão **Encerrar sessão** encerra os processos vinculados após confirmação.
+
+O atalho identifica a pasta da instalação. A central usa o Perl disponível no PATH e inicia `openkore.pl` diretamente com a interface Console. O plugin `profiles` precisa estar habilitado no GordoKore. Quando o Windows disponibiliza uma janela de console clássica, a central tenta incorporá-la. Com Windows Terminal ou outras configurações incompatíveis, o console permanece em uma janela externa.
+
 ### Reduzir a renderização em segundo plano
 
 Em cada perfil, a opção **Minimizar client em segundo plano para reduzir renderização** vem habilitada por padrão. Ao trocar de aba ou minimizar o RO Monitor, a central solta a janela incorporada e a minimiza pelo Windows. Ao retornar à sessão, tenta restaurá-la e incorporá-la novamente.

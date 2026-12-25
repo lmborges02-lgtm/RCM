@@ -1,5 +1,9 @@
 """Central de perfis e sessões locais para Windows."""
 import codecs
+import base64
+import shutil
+import sys
+import time
 import ctypes as C
 from ctypes import wintypes as W
 import json
@@ -36,6 +40,43 @@ def new_profile(kind='console'):
     return dict(id=str(uuid.uuid4()), name='Console CMD' if kind == 'console' else 'Novo client',
                 kind=kind, minimize_background=True, render_scale=75 if kind == 'client' else 100, exe=os.environ.get('COMSPEC', 'cmd.exe') if kind == 'console' else '',
                 args='/D /Q /K' if kind == 'console' else '', cwd='')
+
+
+def kore_root(shortcut):
+    """Resolve o diretório do GordoKore pelo atalho local."""
+    path = Path(shortcut)
+    if path.suffix.lower() == '.lnk':
+        quoted = str(path).replace("'", "''")
+        script = ("[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); "
+                  "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('" + quoted + "'); "
+                  "@{Target=$s.TargetPath; Cwd=$s.WorkingDirectory} | ConvertTo-Json -Compress")
+        encoded = base64.b64encode(script.encode('utf-16le')).decode()
+        result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+                                capture_output=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW)
+        if result.returncode: raise ValueError('Não foi possível resolver o atalho do GordoKore.')
+        data = json.loads(result.stdout.decode('utf-8-sig'))
+        target = Path(data['Target'])
+        candidates = [target.parent, Path(data['Cwd'])] if data.get('Cwd') else [target.parent]
+    else:
+        candidates = [path if path.is_dir() else path.parent]
+    for folder in candidates:
+        if (folder / 'openkore.pl').is_file() and (folder / 'profiles').is_dir():
+            return folder.resolve()
+    raise ValueError('O atalho precisa apontar para a pasta do GordoKore com openkore.pl e profiles.')
+
+
+def kore_command(shortcut, profile):
+    root = kore_root(shortcut)
+    if not profile or profile in ('.', '..') or Path(profile).name != profile or not (root / 'profiles' / profile).is_dir():
+        raise ValueError('Selecione um perfil existente do GordoKore.')
+    perl = shutil.which('perl.exe') or shutil.which('perl')
+    if not perl:
+        raise ValueError('Perl não encontrado no PATH do Windows.')
+    perl_dir = Path(perl).resolve().parent
+    env = os.environ.copy()
+    extras = [perl_dir, perl_dir.parent / 'site' / 'bin', perl_dir.parent.parent / 'c' / 'bin']
+    env['PATH'] = os.pathsep.join([str(d) for d in extras if d.is_dir()] + [env.get('PATH', '')])
+    return [perl, 'openkore.pl', '--profile=' + profile, '--interface=Console'], str(root), env
 
 
 class WindowHost:
@@ -114,6 +155,7 @@ class SessionCenter(ttk.Frame):
         self.monitor_items = monitor_items
         self.sessions = {}
         self.events = queue.Queue()
+        self.console_handles = queue.Queue()
         self.host = WindowHost()
         self.closed = False
         self.load_error = None
@@ -209,6 +251,35 @@ class SessionCenter(ttk.Frame):
         scale = tk.StringVar(value=str(p.get('render_scale', 100)))
         ttk.Label(panel, text='Tamanho da janela incorporada (%)').grid(row=7, column=0, sticky='w')
         ttk.Combobox(panel, textvariable=scale, values=('50', '75', '100'), state='readonly', width=8).grid(row=7, column=1, sticky='w')
+        kore_shortcut = tk.StringVar(value=p.get('kore_shortcut', ''))
+        kore_profile = tk.StringVar(value=p.get('kore_profile', ''))
+        ttk.Label(panel, text='Atalho GordoKore').grid(row=8, column=0, sticky='w', pady=5)
+        ttk.Entry(panel, textvariable=kore_shortcut, width=45).grid(row=8, column=1, sticky='ew')
+        ttk.Label(panel, text='Perfil GordoKore').grid(row=9, column=0, sticky='w', pady=5)
+        kore_choices = ttk.Combobox(panel, textvariable=kore_profile, state='readonly', width=42)
+        kore_choices.grid(row=9, column=1, sticky='ew')
+        def read_kore_profiles():
+            try:
+                root = kore_root(kore_shortcut.get())
+                names = sorted(d.name for d in (root / 'profiles').iterdir()
+                               if d.is_dir() and not d.name.startswith(('.', '#')))
+                kore_choices.configure(values=names)
+                if kore_profile.get() not in names:
+                    import re
+                    match = re.match(r'^(\d+)[- _]', Path(fields['exe'].get()).stem)
+                    matches = [n for n in names if match and n.startswith(match.group(1) + '-')]
+                    kore_profile.set(matches[0] if len(matches) == 1 else '')
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                messagebox.showerror('GordoKore', str(exc), parent=dialog)
+        def browse_kore():
+            path = filedialog.askopenfilename(parent=dialog, title='Atalho do GordoKore',
+                                               filetypes=[('Atalhos', '*.lnk'), ('Todos', '*.*')])
+            if path:
+                kore_shortcut.set(path)
+                read_kore_profiles()
+        ttk.Button(panel, text='Procurar', command=browse_kore).grid(row=8, column=2, padx=8)
+        ttk.Button(panel, text='Carregar', command=read_kore_profiles).grid(row=9, column=2, padx=8)
+        if kore_shortcut.get(): read_kore_profiles()
         if not existing:
             fields['kind'].trace_add('write', lambda *_: scale.set('75' if fields['kind'].get() == 'Client' else '100'))
         def save():
@@ -217,13 +288,18 @@ class SessionCenter(ttk.Frame):
             q['id'] = p['id']
             q['minimize_background'] = minimize.get()
             q['render_scale'] = int(scale.get())
+            if q['kind'] == 'client' and kore_shortcut.get().strip():
+                if not kore_profile.get():
+                    messagebox.showerror('GordoKore', 'Selecione o perfil do GordoKore.', parent=dialog); return
+                q['kore_shortcut'] = kore_shortcut.get().strip()
+                q['kore_profile'] = kore_profile.get()
             if not q['name'] or not q['exe']:
                 messagebox.showerror('Perfil', 'Informe nome e executável.', parent=dialog); return
             if q['cwd'] and not Path(q['cwd']).is_dir():
                 messagebox.showerror('Perfil', 'Pasta de trabalho não encontrada.', parent=dialog); return
             updated = [q if item['id'] == q['id'] else item for item in self.profiles] if existing else self.profiles + [q]
             if self.persist(updated): dialog.destroy()
-        ttk.Button(panel, text='Salvar', command=save).grid(row=8, column=2, sticky='e')
+        ttk.Button(panel, text='Salvar', command=save).grid(row=10, column=2, sticky='e')
         dialog.bind('<Escape>', lambda _: dialog.destroy())
 
     def delete(self):
@@ -250,6 +326,24 @@ class SessionCenter(ttk.Frame):
         p = self.selected()
         if not p: return
         ident = p['id']
+        if ident not in self.sessions and p['kind'] == 'client' and p.get('kore_shortcut'):
+            try:
+                command = kore_command(p['kore_shortcut'], p.get('kore_profile', ''))
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                messagebox.showerror('GordoKore', str(exc), parent=self); return
+            console_id = ident + ':kore'
+            if console_id not in self.sessions:
+                console = new_profile('console')
+                console.update(id=console_id, name=p['name'] + ' · GordoKore')
+                if not self.launch_profile(console, command): return
+                self.sessions[console_id]['group'] = ident
+            if self.launch_profile(p):
+                self.sessions[ident]['group'] = ident
+            return
+        self.launch_profile(p)
+
+    def launch_profile(self, p, command=None):
+        ident = p['id']
         if ident in self.sessions:
             self.tabs.select(self.sessions[ident]['page']); return
         try:
@@ -264,17 +358,30 @@ class SessionCenter(ttk.Frame):
             argv = [exe] + self.split_args('dummy.exe ' + args)[1:]
             cwd = p['cwd'] or shortcut_cwd or (str(Path(exe).resolve().parent) if Path(exe).is_file() else None)
             if p['kind'] == 'console':
-                proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW, bufsize=0)
+                env = None
+                if command:
+                    argv, cwd, env = command
+                if command:
+                    proc = subprocess.Popen(argv, cwd=cwd, env=env, creationflags=subprocess.CREATE_NEW_CONSOLE)
+                else:
+                    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW, bufsize=0)
             else:
                 proc = subprocess.Popen(argv, cwd=cwd)
         except (OSError, ValueError) as exc:
             messagebox.showerror('Falha ao abrir', str(exc), parent=self); return
         page = ttk.Frame(self.tabs)
         self.tabs.add(page, text=p['name']); self.tabs.select(page)
-        s = dict(proc=proc, page=page, kind=p['kind'], saved=None, detached=False, background_hwnd=None, economy=False, render_scale=p.get('render_scale', 100), minimize_background=p.get('minimize_background', True))
+        s = dict(proc=proc, page=page, kind=p['kind'], native=bool(command), saved=None, detached=False, background_hwnd=None, economy=False, render_scale=p.get('render_scale', 100), minimize_background=p.get('minimize_background', True))
         self.sessions[ident] = s
-        if p['kind'] == 'console':
+        if command:
+            container = tk.Frame(page, bg='#142E34', width=400, height=250)
+            container.pack(fill='both', expand=True); container.pack_propagate(False)
+            label = tk.Label(container, text='Aguardando console GordoKore…', bg='#142E34', fg='white')
+            label.place(relx=.5, rely=.5, anchor='center')
+            s.update(container=container, label=label, native_hwnd=None)
+            threading.Thread(target=self.find_console, args=(ident, proc), daemon=True).start()
+        elif p['kind'] == 'console':
             page.columnconfigure(0, weight=1); page.rowconfigure(0, weight=1)
             output = tk.Text(page, bg='#132329', fg='#E5F1F2', insertbackground='white',
                              font=('Consolas', 11), wrap='word', state='disabled')
@@ -311,6 +418,27 @@ class SessionCenter(ttk.Frame):
             s.update(container=container, label=label)
         self.refresh()
         self.hint.configure(text=f"Sessão iniciada · PID {proc.pid}")
+        return True
+
+    def find_console(self, ident, proc):
+        # AttachConsole é executado em um auxiliar para preservar o console do aplicativo.
+        code = ("import ctypes,sys; k=ctypes.WinDLL('kernel32'); "
+                "k.GetConsoleWindow.restype=ctypes.c_void_p; "
+                "ok=k.AttachConsole(int(sys.argv[1])); "
+                "print(k.GetConsoleWindow() or 0 if ok else 0)")
+        python = Path(sys.executable)
+        if python.name.lower() == 'pythonw.exe': python = python.with_name('python.exe')
+        for _ in range(30):
+            if proc.poll() is not None: return
+            try:
+                result = subprocess.run([str(python), '-c', code, str(proc.pid)], capture_output=True,
+                                        timeout=3, creationflags=subprocess.CREATE_NO_WINDOW)
+                hwnd = int(result.stdout.strip() or b'0')
+                if hwnd and self.host.user.IsWindowVisible(hwnd):
+                    self.console_handles.put((ident, proc.pid, hwnd)); return
+            except (OSError, ValueError, subprocess.SubprocessError): pass
+            time.sleep(.4)
+        self.console_handles.put((ident, proc.pid, 0))
 
     @staticmethod
     def encoding():
@@ -340,12 +468,25 @@ class SessionCenter(ttk.Frame):
                 if int(out.index('end-1c').split('.')[0]) > 5000: out.delete('1.0', '1000.0')
                 out.see('end'); out.configure(state='disabled')
         except queue.Empty: pass
+        try:
+            while True:
+                ident, pid, hwnd = self.console_handles.get_nowait()
+                session = self.sessions.get(ident)
+                if session and session['proc'].pid == pid:
+                    session['native_hwnd'] = hwnd
+                    if not hwnd:
+                        session['label'].configure(text='Console aberto em janela externa do Windows.')
+        except queue.Empty: pass
         for s in self.sessions.values():
             proc = s['proc']
             if proc.poll() is not None:
                 if not s.get('ended'):
                     s['ended'] = True
-                    if s['kind'] == 'console':
+                    if s.get('native'):
+                        s['saved'] = None
+                        for child in s['page'].winfo_children(): child.destroy()
+                        ttk.Label(s['page'], text='Console GordoKore encerrado.', padding=20).pack(anchor='nw')
+                    elif s['kind'] == 'console':
                         out = s['output']; out.configure(state='normal')
                         out.insert('end', f'\n[Processo encerrado: {proc.returncode}]\n')
                         out.configure(state='disabled'); s['entry'].configure(state='disabled')
@@ -356,6 +497,22 @@ class SessionCenter(ttk.Frame):
                         s['label'].configure(text='Client encerrado. Use Encerrar sessão para fechar a aba.')
                         s['label'].place(relx=.5, rely=.5, anchor='center')
                     self.refresh()
+                continue
+            if s.get('native'):
+                hwnd = s.get('native_hwnd')
+                container = s['container']
+                if hwnd and container.winfo_ismapped():
+                    if not s['saved']:
+                        try:
+                            s['saved'] = self.host.attach(hwnd, container.winfo_id())
+                            s['label'].place_forget()
+                        except OSError:
+                            s['native_hwnd'] = None
+                            s['label'].configure(text='Console aberto em janela externa do Windows.')
+                    if s['saved']:
+                        size = (container.winfo_width(), container.winfo_height())
+                        if size != s.get('size'):
+                            self.host.resize(hwnd, *size); s['size'] = size
                 continue
             if s['kind'] != 'client' or s['detached']: continue
             container = s['container']
@@ -436,8 +593,10 @@ class SessionCenter(ttk.Frame):
         ident, s = self.current()
         if not s: return
         if s['proc'].poll() is None and not messagebox.askyesno('Encerrar sessão',
-                'Encerrar o processo iniciado por esta sessão? Dados não salvos podem ser perdidos.', parent=self): return
-        self.finish(ident)
+                'Encerrar esta sessão e seus processos vinculados? Dados não salvos podem ser perdidos.', parent=self): return
+        group = s.get('group')
+        targets = [i for i, session in self.sessions.items() if session.get('group') == group] if group else [ident]
+        for i in targets: self.finish(i)
 
     def finish(self, ident):
         s = self.sessions[ident]

@@ -31,3 +31,4 @@ Thumbs.db
 # Perfis locais da central
 session-profiles.json
 session-profiles.tmp
+session-profiles.json.bak
