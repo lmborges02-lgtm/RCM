@@ -11,14 +11,18 @@ use Encode ();
 
 sub new {
     my ($class) = @_;
-    binmode STDIN;
-    binmode STDOUT;
-    STDOUT->autoflush(1);
+    # OpenKore pode aplicar :utf8 ao STDIN depois da inicialização.
+    # sysread precisa de um handle independente em modo binário.
+    open my $input, '<&', \*STDIN or die "Cannot duplicate STDIN: $!";
+    binmode $input, ':raw' or die "Cannot set binary input: $!";
+    open my $output, '>&', \*STDOUT or die "Cannot duplicate STDOUT: $!";
+    binmode $output, ':raw' or die "Cannot set binary output: $!";
+    $output->autoflush(1);
     my $get = Win32::API->new('kernel32', 'GetStdHandle', 'N', 'N')
         or die "GetStdHandle unavailable: $^E";
     my $peek = Win32::API->new('kernel32', 'PeekNamedPipe', 'NNNNPN', 'I')
         or die "PeekNamedPipe unavailable: $^E";
-    return bless { handle => $get->Call(4294967286), peek => $peek, buffer => '' }, $class;
+    return bless { handle => $get->Call(4294967286), input => $input, output => $output, peek => $peek, buffer => '' }, $class;
 }
 
 sub getInput {
@@ -38,7 +42,7 @@ sub getInput {
         my $count = unpack('L', $available);
         if ($count) {
             my $bytes = '';
-            my $read = sysread(STDIN, $bytes, $count > 4096 ? 4096 : $count);
+            my $read = sysread($self->{input}, $bytes, $count > 4096 ? 4096 : $count);
             die "RO Monitor input pipe closed" unless $read;
             $self->{buffer} .= $bytes;
             next;
@@ -51,7 +55,8 @@ sub getInput {
 sub writeOutput {
     my ($self, $type, $message, $domain) = @_;
     $message = Encode::encode('UTF-8', $message) if Encode::is_utf8($message);
-    print STDOUT $message;
+    my $output = $self->{output};
+    print {$output} $message;
 }
 
 sub title { return; }
