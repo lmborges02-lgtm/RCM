@@ -22,11 +22,36 @@ sub new {
         or die "GetStdHandle unavailable: $^E";
     my $peek = Win32::API->new('kernel32', 'PeekNamedPipe', 'NNNNPN', 'I')
         or die "PeekNamedPipe unavailable: $^E";
-    return bless { handle => $get->Call(4294967286), input => $input, output => $output, peek => $peek, buffer => '' }, $class;
+    return bless { handle => $get->Call(4294967286), input => $input, output => $output, peek => $peek, buffer => '',
+                   telemetry => $ENV{RO_MONITOR_STATUS}, sequence => 0, activity => 0, errors => 0 }, $class;
+}
+
+sub emit_status {
+    my ($self) = @_;
+    return unless $self->{telemetry};
+    my $now = time;
+    return if $now < ($self->{next_status} || 0);
+    $self->{next_status} = $now + 2;
+    my $phase = defined($main::state) && $main::state == 6 ? 'ready' : 'starting';
+    my $state = 'unknown';
+    if ($phase eq 'ready') {
+        my $value = eval { $Globals::net && $Globals::net->getState() };
+        if (defined $value && $value ne '') {
+            my $in_game = eval { Network::IN_GAME() };
+            $state = defined($in_game) && $value == $in_game ? 'online' : 'offline' if defined $in_game;
+        }
+    }
+    my $sequence = ++$self->{sequence};
+    my $activity = $self->{activity};
+    my $errors = $self->{errors};
+    my $output = $self->{output};
+    print {$output} "\x1eRCM_STATUS " .
+        qq({"version":1,"phase":"$phase","state":"$state","sequence":$sequence,"activity":$activity,"errors":$errors}) . "\x1f";
 }
 
 sub getInput {
     my ($self, $timeout) = @_;
+    $self->emit_status;
     $timeout = 0 unless defined $timeout;
     my $deadline = time + ($timeout > 0 ? $timeout : 0);
     while (1) {
@@ -49,11 +74,20 @@ sub getInput {
         }
         return undef if $timeout == 0 || ($timeout > 0 && time >= $deadline);
         sleep(0.02);
+        $self->emit_status;
     }
 }
 
 sub writeOutput {
     my ($self, $type, $message, $domain) = @_;
+    ++$self->{errors} if $self->{telemetry} && defined($type) && $type eq 'error';
+    if ($self->{telemetry} && defined($message) && $message =~ /\S/ && (!defined($type) || $type ne 'error')) {
+        # Mensagens repetidas sem mudança não renovam o sinal de atividade.
+        if (!defined($self->{last_message}) || $message ne $self->{last_message}) {
+            ++$self->{activity};
+            $self->{last_message} = $message;
+        }
+    }
     $message = Encode::encode('UTF-8', $message) if Encode::is_utf8($message);
     my $output = $self->{output};
     print {$output} $message;

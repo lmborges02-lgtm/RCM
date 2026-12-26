@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from session_monitor import ConsoleStream
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -35,6 +36,39 @@ class PerlConsoleTests(unittest.TestCase):
                                     capture_output=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, 'help\nação\n'.encode('utf-8'))
+
+    def test_status_is_framed_and_tracks_console_activity(self):
+        perl = shutil.which('perl')
+        check = subprocess.run([perl, '-MWin32::API', '-MConfig', '-e',
+                                'exit($Config{ptrsize} == 4 ? 0 : 1)'],
+                               capture_output=True, timeout=10)
+        if check.returncode:
+            self.skipTest('Requer Perl de 32 bits com Win32::API')
+        with tempfile.TemporaryDirectory() as directory:
+            stub = Path(directory)
+            (stub / 'Interface.pm').write_text('package Interface; 1;\n', encoding='ascii')
+            (stub / 'I18N.pm').write_text(
+                'package I18N; use Exporter "import"; our @EXPORT_OK = qw(UTF8ToString); '
+                'sub UTF8ToString { $_[0] } 1;\n', encoding='ascii')
+            code = (
+                'sub FakeNet::getState { 5 } sub Network::IN_GAME { 5 } '
+                '$main::state=6; $Globals::net=bless {}, "FakeNet"; '
+                'my $c=Interface::Console::ROMonitor->new; $c->emit_status; '
+                '$c->writeOutput("message", "hello", ""); '
+                '$c->writeOutput("error", "oops", ""); '
+                '$c->{next_status}=0; $c->emit_status;'
+            )
+            result = subprocess.run(
+                [perl, '-I', str(ROOT / 'perl-lib'), '-I', directory,
+                 '-MInterface::Console::ROMonitor', '-e', code],
+                input=b'', capture_output=True, timeout=15,
+                env={**os.environ, 'RO_MONITOR_STATUS': '1'})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            visible, reports = ConsoleStream().feed(result.stdout.decode('utf-8'))
+            self.assertEqual(visible, 'hellooops')
+            self.assertEqual([(r['phase'], r['state'], r['sequence'], r['activity'], r['errors'])
+                              for r in reports],
+                             [('ready', 'online', 1, 0, 0), ('ready', 'online', 2, 1, 1)])
 
 if __name__ == '__main__':
     unittest.main()

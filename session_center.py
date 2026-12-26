@@ -16,6 +16,7 @@ import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from session_layout import SessionSelector, ClientViewport
+from session_monitor import ConsoleStream, ConsoleWatch, profile_config
 import uuid
 
 
@@ -102,6 +103,7 @@ def prepare_kore_command(command, base):
     argv = list(argv)
     argv[-1] = '--interface=Console::ROMonitor'
     env = env.copy()
+    env['RO_MONITOR_STATUS'] = '1'
     env['PERL5LIB'] = os.pathsep.join(filter(None, [str(library), env.get('PERL5LIB', '')]))
     return argv, cwd, env
 
@@ -124,6 +126,12 @@ class WindowHost:
         self.set_style = getattr(u, 'SetWindowLongPtrW', u.SetWindowLongW)
         self.get_style.argtypes = [W.HWND, C.c_int]; self.get_style.restype = C.c_ssize_t
         self.set_style.argtypes = [W.HWND, C.c_int, C.c_ssize_t]; self.set_style.restype = C.c_ssize_t
+        u.GetForegroundWindow.restype = W.HWND
+        u.GetAncestor.argtypes = [W.HWND, W.UINT]; u.GetAncestor.restype = W.HWND
+        u.GetFocus.restype = W.HWND
+        u.SetFocus.argtypes = [W.HWND]; u.SetFocus.restype = W.HWND
+        u.IsChild.argtypes = [W.HWND, W.HWND]
+        u.AttachThreadInput.argtypes = [W.DWORD, W.DWORD, W.BOOL]
         u.SetWindowPos.argtypes = [W.HWND, W.HWND, C.c_int, C.c_int, C.c_int, C.c_int, W.UINT]
 
     def find(self, pid):
@@ -161,6 +169,28 @@ class WindowHost:
         u.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037)
         return (hwnd, old_parent, style, rect.left, rect.top, rect.right-rect.left, rect.bottom-rect.top)
 
+    def focus(self, hwnd, root):
+        u = self.user
+        if not u.IsWindow(hwnd): return False
+        foreground = u.GetForegroundWindow()
+        if not foreground or u.GetAncestor(foreground, 2) != u.GetAncestor(root, 2):
+            return False
+        target_thread = u.GetWindowThreadProcessId(hwnd, None)
+        current_thread = C.WinDLL('kernel32').GetCurrentThreadId()
+        if not target_thread: return False
+        attached = False
+        if target_thread != current_thread:
+            attached = bool(u.AttachThreadInput(current_thread, target_thread, True))
+            if not attached: return False
+        try:
+            focused = u.GetFocus()
+            if focused == hwnd or (focused and u.IsChild(hwnd, focused)): return True
+            C.set_last_error(0)
+            previous = u.SetFocus(hwnd)
+            return bool(previous or u.GetFocus() == hwnd)
+        finally:
+            if attached: u.AttachThreadInput(current_thread, target_thread, False)
+
     def visible(self, hwnd, show):
         # Alterar a visibilidade preserva o HWND, o pai e a geometria.
         flags = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x4000
@@ -180,7 +210,7 @@ class WindowHost:
 
 
 class SessionCenter(ttk.Frame):
-    def __init__(self, parent, base, resolve_shortcut, split_args, monitor_items):
+    def __init__(self, parent, base, resolve_shortcut, split_args, monitor_items, monitor_update=None):
         super().__init__(parent, padding=16)
         self.path = Path(base) / 'session-profiles.json'
         self.resolve_shortcut = resolve_shortcut
@@ -189,6 +219,13 @@ class SessionCenter(ttk.Frame):
         self.sessions = {}
         self.events = queue.Queue()
         self.console_handles = queue.Queue()
+        self.status_events = queue.Queue()
+        self.monitor_update = monitor_update
+        self.events_to_app = queue.Queue()
+        self.recoveries = {}
+        self.next_recovery_at = 0
+        self.recovery_spacing = 15
+        self.last_monitor_refresh = 0
         self.host = WindowHost()
         self.closed = False
         self.load_error = None
@@ -218,19 +255,29 @@ class SessionCenter(ttk.Frame):
         right.grid(row=1, column=1, sticky='nsew')
         right.columnconfigure(0, weight=1); right.rowconfigure(1, weight=1)
         bar = ttk.Frame(right); bar.grid(row=0, column=0, sticky='ew', pady=(0, 8))
+        ttk.Button(bar, text='Focar client', command=self.focus_selected).pack(side='left')
         ttk.Button(bar, text='Economia', command=self.economy_selected).pack(side='left')
         ttk.Button(bar, text='Ajustar à área', command=self.fit_selected).pack(side='left', padx=6)
         ttk.Button(bar, text='Soltar janela', command=self.detach_selected).pack(side='left', padx=6)
         ttk.Button(bar, text='Encerrar sessão', command=self.stop_selected).pack(side='left', padx=6)
         self.tabs = SessionSelector(right)
         self.tabs.on_select = self.present_sessions
+        self.tabs.on_user_select = lambda: self.after_idle(self.focus_selected)
         self.tabs.grid(row=1, column=0, sticky='nsew')
         self.hint = ttk.Label(right, text='Abra um perfil para iniciar uma sessão.', wraplength=550)
         self.hint.grid(row=2, column=0, sticky='w', pady=(8, 0))
         self.refresh()
         if self.load_error:
             self.after(300, lambda: messagebox.showerror('Perfis', self.load_error, parent=self))
-        self.after(150, self.tick)
+        self.tick_after = self.after(150, self.tick)
+        self.bind('<Destroy>', self.on_destroy, add='+')
+
+    def on_destroy(self, event):
+        if event.widget is self:
+            self.closed = True
+            if self.tick_after:
+                self.after_cancel(self.tick_after)
+                self.tick_after = None
 
     def refresh(self):
         self.listbox.delete(0, 'end')
@@ -321,6 +368,12 @@ class SessionCenter(ttk.Frame):
             q['id'] = p['id']
             q['minimize_background'] = p.get('minimize_background', True)
             q['window_fraction'] = p.get('window_fraction', 1.0)
+            try:
+                off, inactive = int(offline.get()), int(idle.get())
+                if not 15 <= off <= 600 or not 60 <= inactive <= 3600: raise ValueError()
+            except ValueError:
+                messagebox.showerror('Monitoramento', 'Offline: 15–600 s. Inatividade: 60–3600 s.', parent=dialog); return
+            q['monitor_offline_seconds'], q['monitor_idle_seconds'] = off, inactive
             if q['kind'] == 'client' and kore_shortcut.get().strip():
                 if not kore_profile.get():
                     messagebox.showerror('GordoKore', 'Selecione o perfil do GordoKore.', parent=dialog); return
@@ -332,7 +385,13 @@ class SessionCenter(ttk.Frame):
                 messagebox.showerror('Perfil', 'Pasta de trabalho não encontrada.', parent=dialog); return
             updated = [q if item['id'] == q['id'] else item for item in self.profiles] if existing else self.profiles + [q]
             if self.persist(updated): dialog.destroy()
-        ttk.Button(panel, text='Salvar', command=save).grid(row=10, column=2, sticky='e')
+        offline = tk.StringVar(value=str(p.get('monitor_offline_seconds', 45)))
+        idle = tk.StringVar(value=str(p.get('monitor_idle_seconds', 300)))
+        ttk.Label(panel, text='Tolerância offline (s)').grid(row=10, column=0, sticky='w', pady=5)
+        ttk.Spinbox(panel, from_=15, to=600, textvariable=offline, width=10).grid(row=10, column=1, sticky='w')
+        ttk.Label(panel, text='Inatividade no console (s)').grid(row=11, column=0, sticky='w', pady=5)
+        ttk.Spinbox(panel, from_=60, to=3600, textvariable=idle, width=10).grid(row=11, column=1, sticky='w')
+        ttk.Button(panel, text='Salvar', command=save).grid(row=12, column=2, sticky='e')
         dialog.bind('<Escape>', lambda _: dialog.destroy())
 
     def delete(self):
@@ -359,11 +418,19 @@ class SessionCenter(ttk.Frame):
         p = self.selected()
         if not p: return
         ident = p['id']
+        if p['kind'] == 'client' and not p.get('kore_shortcut'):
+            messagebox.showinfo('Monitoramento', 'Vincule um perfil do GordoKore em Editar perfil antes de iniciar o client.', parent=self)
+            return
         if ident not in self.sessions and p['kind'] == 'client' and p.get('kore_shortcut'):
             try:
                 command = prepare_kore_command(kore_command(p['kore_shortcut'], p.get('kore_profile', '')), self.path.parent)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 messagebox.showerror('GordoKore', str(exc), parent=self); return
+            if command[0][-1] != '--interface=Console::ROMonitor':
+                messagebox.showerror('Monitoramento',
+                    'O monitoramento integrado exige Perl de 32 bits com Win32::API. '
+                    'A sessão não foi iniciada para evitar funcionar sem monitoramento.', parent=self)
+                return
             console_id = ident + ':kore'
             if console_id not in self.sessions:
                 console = new_profile('console')
@@ -372,6 +439,10 @@ class SessionCenter(ttk.Frame):
                 self.sessions[console_id]['group'] = ident
             if self.launch_profile(p):
                 self.sessions[ident]['group'] = ident
+                self.sessions[ident]['console_id'] = console_id
+                self.sessions[ident]['watch'] = ConsoleWatch(time.monotonic(), profile_config(p))
+            else:
+                self.finish(console_id)
             return
         self.launch_profile(p)
 
@@ -408,6 +479,9 @@ class SessionCenter(ttk.Frame):
         page = ttk.Frame(self.tabs)
         self.tabs.add(page, text=p['name']); self.tabs.select(page)
         s = dict(proc=proc, page=page, kind=p['kind'], native=native, saved=None, detached=False, economy=False)
+        s['name'] = p['name']
+        s['launch_spec'] = dict(argv=list(argv), cwd=cwd, env=env if p['kind'] == 'console' else None,
+                                piped=piped, native=native)
         self.sessions[ident] = s
         if native:
             container = tk.Frame(page, bg='#142E34', width=400, height=250)
@@ -428,9 +502,10 @@ class SessionCenter(ttk.Frame):
             s.update(output=output, entry=entry, history=[], cursor=0)
             def send(_=None):
                 line = entry.get()
-                if proc.poll() is not None: return
+                current = s['proc']
+                if current.poll() is not None: return
                 try:
-                    proc.stdin.write((line + '\r\n').encode('utf-8' if piped else self.encoding(), errors='replace')); proc.stdin.flush()
+                    current.stdin.write((line + '\r\n').encode('utf-8' if piped else self.encoding(), errors='replace')); current.stdin.flush()
                 except (OSError, ValueError): return
                 entry.delete(0, 'end')
                 if line: s['history'].append(line)
@@ -442,7 +517,7 @@ class SessionCenter(ttk.Frame):
                 return 'break'
             entry.bind('<Return>', send)
             entry.bind('<Up>', lambda _: history(-1)); entry.bind('<Down>', lambda _: history(1))
-            threading.Thread(target=self.read_console, args=(ident, proc, 'utf-8' if piped else None), daemon=True).start()
+            threading.Thread(target=self.read_console, args=(ident, proc, 'utf-8' if piped else None, bool(command and piped)), daemon=True).start()
             entry.focus_set()
         else:
             import re
@@ -492,17 +567,29 @@ class SessionCenter(ttk.Frame):
     def encoding():
         return 'cp' + str(C.WinDLL('kernel32').GetOEMCP())
 
-    def read_console(self, ident, proc, encoding=None):
+    def read_console(self, ident, proc, encoding=None, monitored=False):
         decoder = codecs.getincrementaldecoder(encoding or self.encoding())(errors='replace')
+        parser = ConsoleStream() if monitored else None
         try:
             while True:
                 data = os.read(proc.stdout.fileno(), 4096)
                 if not data: break
-                self.events.put((ident, proc.pid, decoder.decode(data)))
+                text = decoder.decode(data)
+                if parser:
+                    text, reports = parser.feed(text)
+                    for report in reports:
+                        self.status_events.put((ident, proc.pid, report, time.monotonic()))
+                if text: self.events.put((ident, proc.pid, text))
             tail = decoder.decode(b'', final=True)
+            if parser:
+                tail, reports = parser.feed(tail)
+                for report in reports:
+                    self.status_events.put((ident, proc.pid, report, time.monotonic()))
+                tail += parser.finish()
             if tail: self.events.put((ident, proc.pid, tail))
         except (OSError, ValueError): pass
         finally:
+            if monitored: self.status_events.put((ident, proc.pid, None, time.monotonic()))
             proc.stdout.close()
 
     def tick(self):
@@ -528,7 +615,9 @@ class SessionCenter(ttk.Frame):
                     if not hwnd:
                         session['label'].configure(text='Console aberto em janela externa do Windows.')
         except queue.Empty: pass
+        self.run_monitors()
         for s in self.sessions.values():
+            if s.get('recovering'): continue
             proc = s['proc']
             if proc.poll() is not None:
                 if not s.get('ended'):
@@ -579,6 +668,8 @@ class SessionCenter(ttk.Frame):
                             s['ratio_known'] = True
                         container.set_host(self.host, hwnd)
                         s['label'].place_forget()
+                        if str(s['page']) == self.tabs.select():
+                            self.after_idle(self.focus_selected)
                     except OSError as exc:
                         s['detached'] = True
                         s['label'].configure(text=f'Janela externa mantida. {exc}')
@@ -590,7 +681,125 @@ class SessionCenter(ttk.Frame):
                     container.clear_host()
                     s['saved'] = None; s.pop('size', None)
         self.present_sessions()
-        self.after(200, self.tick)
+        self.tick_after = self.after(200, self.tick)
+
+
+    def run_monitors(self):
+        now = time.monotonic()
+        while True:
+            try: ident, pid, report, stamp = self.status_events.get_nowait()
+            except queue.Empty: break
+            console = self.sessions.get(ident)
+            if not console or console['proc'].pid != pid: continue
+            client = self.sessions.get(console.get('group'))
+            watch = client.get('watch') if client else None
+            if not watch: continue
+            if report is None: watch.closed()
+            else: watch.receive(report, stamp)
+
+        # Apenas uma recuperação por vez reduz picos durante a inicialização.
+        for ident, job in list(self.recoveries.items()):
+            client = self.sessions.get(ident)
+            console = self.sessions.get(job['console_id'])
+            if not client or not console:
+                self.recoveries.pop(ident, None); continue
+            watch = client['watch']
+            targets = [client, console] if job['action'] == 'pair' else [client]
+            if any(s['proc'].poll() is None for s in targets):
+                if now < job['deadline']: continue
+                for target in targets: target.pop('recovering', None)
+                watch.failed('Falha ao encerrar processo · intervenção necessária')
+                self.recoveries.pop(ident, None)
+                self.log_monitor(client, watch.detail)
+                continue
+            try:
+                if job['action'] == 'pair':
+                    old = console['proc']
+                    if old.stdin: old.stdin.close()
+                    spec = console['launch_spec']
+                    proc = subprocess.Popen(spec['argv'], cwd=spec['cwd'], env=spec['env'],
+                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW, bufsize=0)
+                    console['proc'] = proc
+                    console.pop('ended', None); console.pop('recovering', None)
+                    console['entry'].configure(state='normal')
+                    console['output'].configure(state='normal')
+                    console['output'].insert('end', '\n[Console reiniciado]\n')
+                    console['output'].configure(state='disabled')
+                    watch.reset_console(now)
+                    threading.Thread(target=self.read_console, args=(job['console_id'], proc, 'utf-8', True),
+                                     daemon=True).start()
+                spec = client['launch_spec']
+                client['proc'] = subprocess.Popen(spec['argv'], cwd=spec['cwd'])
+                client.pop('ended', None); client.pop('recovering', None)
+                client['detached'] = False
+                client['label'].configure(text='Aguardando a janela do client…')
+                client['label'].place(relx=.5, rely=.5, anchor='center')
+                if job['action'] == 'client': watch.client_started(now)
+                self.log_monitor(client, 'Processos reabertos' if job['action'] == 'pair' else 'Client reaberto no mesmo contêiner')
+            except (OSError, ValueError, RuntimeError) as exc:
+                for target in targets: target.pop('recovering', None)
+                watch.failed('Falha ao reiniciar · ' + str(exc))
+                self.log_monitor(client, watch.detail)
+            self.recoveries.pop(ident, None)
+
+        for ident, client in list(self.sessions.items()):
+            watch = client.get('watch')
+            if not watch: continue
+            action = watch.decide(now)
+            if not action or self.recoveries or now < self.next_recovery_at: continue
+            kind, reason = action
+            console_id = client['console_id']
+            console = self.sessions.get(console_id)
+            if not console:
+                watch.failed('Console vinculado indisponível'); continue
+            watch.action_started(kind, reason, now)
+            targets = [client, console] if kind == 'pair' else [client]
+            try:
+                if client.get('saved'):
+                    self.host.visible(client['saved'][0], False)
+                    client['container'].clear_host()
+                    client['saved'] = None
+                    client.pop('presented', None)
+                for target in targets:
+                    target['recovering'] = True
+                    if target['proc'].poll() is None: target['proc'].terminate()
+                self.recoveries[ident] = dict(action=kind, console_id=console_id, deadline=now + 10)
+                self.next_recovery_at = now + self.recovery_spacing
+                self.log_monitor(client, f'Reinício de {"console e client" if kind == "pair" else "client"} por {reason}')
+            except OSError as exc:
+                for target in targets: target.pop('recovering', None)
+                watch.failed('Falha ao encerrar · ' + str(exc))
+                self.log_monitor(client, watch.detail)
+
+        while True:
+            try: event = self.events_to_app.get_nowait()
+            except queue.Empty: break
+            if self.monitor_update: self.monitor_update(None, event)
+        if self.monitor_update and now - self.last_monitor_refresh >= 1:
+            rows = []
+            for ident, s in self.sessions.items():
+                watch = s.get('watch')
+                if watch:
+                    fresh = watch.last_report is not None and now - watch.last_report <= watch.config.stale
+                    state = watch.report['state'] if fresh and watch.report['phase'] == 'ready' else 'unknown'
+                    rows.append(dict(id=ident, name=s.get('name', ident), detail=watch.detail,
+                                     paused=watch.paused, locked=watch.locked, attempts=len(watch.actions),
+                                     state=state))
+            self.monitor_update(rows)
+            self.last_monitor_refresh = now
+
+    def log_monitor(self, session, detail):
+        self.events_to_app.put(('log', session.get('name', 'Sessão') + ': ' + detail))
+
+    def toggle_watch(self, ident):
+        session = self.sessions.get(ident)
+        if not session or not session.get('watch'): return
+        watch = session['watch']
+        if watch.pending: return
+        if watch.locked: watch.paused = True
+        watch.pause(time.monotonic())
+        self.last_monitor_refresh = 0
 
     def present_sessions(self):
         selected = self.tabs.select()
@@ -613,6 +822,15 @@ class SessionCenter(ttk.Frame):
     def current(self):
         tab = self.tabs.select()
         return next(((i, s) for i, s in self.sessions.items() if str(s['page']) == tab), (None, None))
+
+    def focus_selected(self):
+        _, session = self.current()
+        if not session or session['kind'] != 'client' or not session.get('saved') or session.get('economy'):
+            return
+        if self.host.focus(session['saved'][0], self.winfo_toplevel().winfo_id()):
+            self.hint.configure(text='Teclado direcionado ao client selecionado.')
+        else:
+            self.hint.configure(text='Clique no client para dar foco ao teclado.')
 
     def fit_selected(self):
         _, s = self.current()
@@ -652,6 +870,7 @@ class SessionCenter(ttk.Frame):
         if s['proc'].poll() is None and not messagebox.askyesno('Encerrar sessão',
                 'Encerrar esta sessão e seus processos vinculados? Dados não salvos podem ser perdidos.', parent=self): return
         group = s.get('group')
+        if group: self.recoveries.pop(group, None)
         targets = [i for i, session in self.sessions.items() if session.get('group') == group] if group else [ident]
         for i in targets: self.finish(i)
 
@@ -676,5 +895,6 @@ class SessionCenter(ttk.Frame):
                 return False
         for ident in list(self.sessions):
             if not self.finish(ident): return False
+        self.recoveries.clear()
         self.closed = True
         return True

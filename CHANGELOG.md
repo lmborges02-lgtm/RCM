@@ -2,6 +2,10 @@
 
 ## Não lançado
 
+- Monitoramento automático das sessões vinculadas pelo status do console GordoKore.
+- Recuperação do client no mesmo contêiner, com escalonamento para console e client.
+- Foco do teclado para o client selecionado e painel de monitoramento por sessão.
+
 - Arquivo de status separado por profile do OpenKore em uma instalação compartilhada, mantendo o caminho antigo para instalações sem profile.
 - Campo de status do OpenKore e botões de edição agora aparecem em linhas distintas.
 - Guias de instalação, migração e solução de problemas atualizados.

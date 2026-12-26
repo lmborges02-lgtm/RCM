@@ -37,7 +37,7 @@ class EmbeddedWindowTests(unittest.TestCase):
                     center.profiles.append(profile)
                     center.refresh()
                     center.listbox.selection_set(i)
-                    center.launch()
+                    center.launch_profile(profile)
                     deadline = time.monotonic() + 8
                     while not center.sessions[profile['id']]['saved'] and time.monotonic() < deadline:
                         pump(.05)

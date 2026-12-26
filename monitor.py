@@ -216,6 +216,7 @@ class App:
         self.root = root
         self.events = queue.Queue()
         self.notice_states = {}
+        self.session_notice_states = {}
         self.discord = DiscordNotifier(lambda line: self.events.put(('log', line)))
         self.stop = threading.Event()
         self.worker = None
@@ -326,9 +327,37 @@ class App:
             client_only.append(admin_hint)
         self.tabs.add(KafraTab(self.tabs, BASE), text='Kafra Watch', underline=0)
         self.tabs.insert(1, self.tabs.tabs()[-1])
-        self.session_center = SessionCenter(self.tabs, BASE, resolve, argv, self.items)
+        # O monitor antigo permanece apenas como configuração de importação.
+        self.tabs.forget(clients_panel)
+        panel = ttk.Frame(self.tabs, padding=20, style='Surface.TFrame')
+        self.tabs.add(panel, text='Monitoramento')
+        self.tabs.insert(0, panel)
+        ttk.Label(panel, text='Monitoramento por console', style='Section.TLabel').pack(anchor='w')
+        ttk.Label(panel, text='Cada sessão vinculada inicia o monitor automaticamente. '
+                  'O estado vem do console GordoKore.', style='SurfaceMuted.TLabel',
+                  wraplength=900).pack(anchor='w', pady=(6, 14))
+        self.monitor_table = ttk.Treeview(panel, columns=('name', 'status', 'attempts'),
+                                         show='headings', selectmode='browse', height=12)
+        for key, title, width in [('name', 'PERFIL', 250), ('status', 'ESTADO', 480),
+                                  ('attempts', 'TENTATIVAS / 15 MIN', 160)]:
+            self.monitor_table.heading(key, text=title)
+            self.monitor_table.column(key, width=width, stretch=key != 'attempts')
+        self.monitor_table.pack(fill='both', expand=True)
+        monitor_actions = ttk.Frame(panel)
+        monitor_actions.pack(fill='x', pady=(12, 0))
+        def toggle_selected_watch():
+            selected = self.monitor_table.selection()
+            if selected: self.session_center.toggle_watch(selected[0])
+        ttk.Button(monitor_actions, text='Pausar / retomar / rearmar',
+                   command=toggle_selected_watch).pack(side='left')
+        ttk.Button(monitor_actions, text='Abrir central',
+                   command=lambda: self.tabs.select(self.session_center)).pack(side='left', padx=8)
+        self.session_center = SessionCenter(self.tabs, BASE, resolve, argv, self.items,
+                                            monitor_update=self.update_session_monitor)
         self.tabs.add(self.session_center, text='Central de sessões')
         self.tabs.insert(1, self.session_center)
+        self.tabs.select(self.session_center)
+        for widget in client_only: widget.grid_remove()
         def update_section(_event):
             show = self.tabs.select() == str(clients_panel)
             for widget in client_only:
@@ -336,6 +365,34 @@ class App:
         self.tabs.bind('<<NotebookTabChanged>>', update_section)
         self.refresh(); root.after(150, self.drain)
         root.protocol('WM_DELETE_WINDOW', self.close)
+
+    def update_session_monitor(self, rows, event=None):
+        if event:
+            self.events.put(event)
+            return
+        if rows is None: return
+        wanted = {row['id'] for row in rows}
+        for ident in list(self.session_notice_states):
+            if ident not in wanted: del self.session_notice_states[ident]
+        for ident in self.monitor_table.get_children():
+            if ident not in wanted: self.monitor_table.delete(ident)
+        for row in rows:
+            state = row['state']
+            previous = self.session_notice_states.get(row['id'])
+            if state != previous:
+                self.session_notice_states[row['id']] = state
+                if previous is not None:
+                    label = {'online': 'online', 'offline': 'offline', 'unknown': 'desconhecido'}[state]
+                    self.discord.notify(f"{row['name']}: {label}, conforme o status do console.")
+            values = (row['name'], row['detail'], row['attempts'])
+            if self.monitor_table.exists(row['id']):
+                if self.monitor_table.item(row['id'], 'values') != tuple(map(str, values)):
+                    self.monitor_table.item(row['id'], values=values)
+            else:
+                self.monitor_table.insert('', 'end', iid=row['id'], values=values)
+        active = sum(not row['paused'] and not row['locked'] for row in rows)
+        self.phase.configure(text=f'MONITORANDO {active}' if active else 'SEM MONITOR ATIVO',
+                             bg='#31584B' if active else '#29454C', fg='#E4EFF1')
 
     def build_discord_tab(self):
         panel = ttk.Frame(self.tabs, padding=20)

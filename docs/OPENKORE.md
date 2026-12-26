@@ -1,22 +1,25 @@
-# Conexão pelo OpenKore
+# Monitoramento pelo console GordoKore
 
-1. Copie `plugins/rcm_status.pl` para a pasta `plugins` do OpenKore. Se vários profiles compartilham a instalação, copie **uma vez**.
-2. Em cada console aberto, execute `plugin load rcm_status` ou, se já estiver carregado, `plugin reload rcm_status`. Para carregamento seletivo (`loadPlugins 2`), inclua `rcm_status` em `loadPlugins_list` no `control/sys.txt`.
-3. Confira `[RCM] Status em:` no console. Com um profile ativo chamado `Conta01`, o arquivo é `logs/rcm-status-Conta01.json`. Uma instalação sem profile continua usando `logs/rcm-status.json`. Os arquivos são atualizados aproximadamente a cada dois segundos.
-4. Ao migrar, pause o RCM, troque o caminho antigo em cada cadastro e retome o monitoramento. Com dois profiles diferentes ativos, confira se cada um atualiza seu próprio arquivo e se a coluna **Estado do client** mostra o estado esperado.
+Na **Central de sessões**, edite o perfil do client, selecione o atalho do GordoKore e carregue o perfil correspondente. Salve e abra a sessão. A central inicia ambos os processos e ativa o monitoramento automaticamente.
 
-Use **uma instância por profile na mesma instalação**. Duas instâncias com o mesmo profile ainda escrevem no mesmo arquivo. Ao trocar de profile, o plugin passa a atualizar o novo arquivo e o anterior expira. O cadastro do RCM continua vinculado ao caminho que você configurou.
+O adaptador `Console::ROMonitor` envia pelo pipe do console um status a cada dois segundos. O status informa a fase de inicialização, o estado de conexão do OpenKore, a sequência, a atividade de saída e a contagem de erros. As mensagens de status são removidas da área de texto. A central não captura a tela nem usa o antigo JSON de status para recuperar essas sessões.
 
-O plugin observa `Network::IN_GAME`, `Network::stateChanged` e `disconnected`. Não envia comandos ou pacotes ao jogo. Seu JSON inclui apenas versão, PID do OpenKore, sequência, horário, estado e uma indicação de recuperação; não inclui nomes de personagens, contas ou senhas. Não lê o log de console.
+## Recuperação
 
-No monitor, pause, selecione o client e clique em **Editar selecionado**. Preencha **Status do OpenKore** com o caminho completo do arquivo indicado no console do profile correspondente. Este arquivo tem prioridade sobre a captura visual: sprites animados não cancelam uma desconexão informada pelo OpenKore. O campo **Tempo sem movimento** também define, nesta versão, o tempo de tolerância para a desconexão (padrão 120 s).
+- Após a tolerância inicial de 180 segundos, uma desconexão persistente por 45 segundos inicia a recuperação. A tolerância offline pode ser alterada em **Editar perfil**.
+- A inatividade de saída do console por 300 segundos também inicia a recuperação. Ajuste o tempo no perfil se o personagem costuma ficar parado ou o console é silencioso.
+- Ausência de status por 20 segundos após a inicialização, estado desconhecido persistente e cinco erros em 60 segundos também são sinais de falha.
+- A central reinicia primeiro o client no mesmo contêiner. Se o console não indicar recuperação em até 90 segundos, reinicia o console e o client. Se o console encerrar, ambos são reiniciados diretamente.
+- As ações são espaçadas globalmente por 15 segundos. Após três tentativas em 15 minutos, a sessão fica bloqueada para recuperação automática até ser rearmada em **Monitoramento**.
 
-- **Online**: OpenKore informa estado de servidor de mapa. Não é uma consulta independente ao servidor oficial.
-- **Offline**: OpenKore deixou de informar esse estado. A recuperação requer conexão anterior observada pelo plugin ou evento `disconnected`, mais uma falha persistente durante a tolerância.
-- **Desconhecido**: arquivo ausente, inválido, grande demais ou sem atualização por mais de 15 s. Não reinicia o client por esse motivo.
+A aba **Monitoramento** mostra o estado e permite pausar, retomar ou rearmar cada sessão. Os eventos aparecem em **Eventos**. Mudanças de conexão também podem ser enviadas ao Discord quando configurado.
 
-A primeira desconexão já existente antes de carregar o plugin pode aparecer como **aguardando primeira conexão**, sem recuperação automática. Isso evita tratar a tela de login inicial como travamento. Depois de uma conexão ou evento confirmado, uma desconexão persistente entra na fila de reinícios. O monitor confirma novamente o status antes de encerrar e preserva o intervalo global de 60 s e o limite de tentativas.
+## Requisitos e limites
 
-Se o próprio OpenKore parar ou bloquear seu loop, o heartbeat expira e o monitor informa desconhecido. Esta versão não reinicia automaticamente o OpenKore. Depois de reiniciar o client, sua conexão ao mapa continua dependendo do jogo/OpenKore; abrir o executável não equivale a reconectar o personagem.
+O GordoKore precisa estar instalado, com suporte a profiles habilitado. O Perl no PATH deve ser de 32 bits e ter `Win32::API`. A central informa a incompatibilidade antes de iniciar uma sessão vinculada. O adaptador não exige instalar o antigo plugin de status.
 
-A aba Discord envia mudanças online/offline/desconhecido quando os avisos estão habilitados. Os arquivos de status são locais; não devem ser publicados como exemplos reais.
+O estado online é o informado pelo OpenKore. Um jogo travado enquanto o console continua indicando conexão e atividade pode passar despercebido. Um console silencioso também pode provocar recuperação mesmo com o jogo funcionando. O monitor não confirma a renderização nem realiza login.
+
+Para atalhos como Alt+Q e F1, selecione a sessão e use **Focar client**. Alguns modos de entrada ou gráficos exigem uma janela de primeiro nível. Se o jogo continuar ignorando as teclas, use **Soltar janela** e clique no client. A incorporação depende das permissões, do DPI e do suporte do client a janelas filhas.
+
+O plugin `plugins/rcm_status.pl` e o arquivo JSON continuam disponíveis para instalações antigas. A central de sessões usa o status do console.

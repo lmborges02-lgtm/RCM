@@ -21,6 +21,7 @@ class SessionSelector(ttk.Frame):
         self.names = []
         self.current_page = None
         self.on_select = None
+        self.on_user_select = None
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
         header = ttk.Frame(self)
@@ -54,12 +55,15 @@ class SessionSelector(ttk.Frame):
 
     def choose(self, _=None):
         i = self.combo.current()
-        if 0 <= i < len(self.pages): self.select(self.pages[i])
+        if 0 <= i < len(self.pages):
+            self.select(self.pages[i])
+            if self.on_user_select: self.on_user_select()
 
     def step(self, direction):
         if self.pages:
             i = self.pages.index(self.current_page) if self.current_page in self.pages else 0
             self.select(self.pages[(i + direction) % len(self.pages)])
+            if self.on_user_select: self.on_user_select()
 
     def forget(self, page):
         i = self.pages.index(page)
