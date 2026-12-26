@@ -19,19 +19,25 @@ A central inicia o GordoKore com o perfil escolhido e abre o client associado. O
 
 A aba **Monitoramento** mostra os estados e as tentativas de cada sessão. O adaptador do console fornece o estado de conexão, a atividade e os erros. A recuperação usa apenas esses sinais.
 
-Depois de uma tolerância inicial de 180 s, uma desconexão persistente por 45 s pode reiniciar o client. A inatividade do console por 300 s, erros repetidos e falta de resposta também podem disparar a recuperação. Se o client não recuperar em 90 s, a central reinicia o console e o client. O contêiner do client é preservado.
+Depois de uma tolerância inicial de 180 s, uma desconexão persistente por 45 s pode reiniciar o client. A inatividade do console por 300 s, erros repetidos, falta de resposta ou encerramento do client também podem disparar a recuperação. A recuperação por inatividade pode ser desativada por perfil. Se o client não recuperar em 90 s, a central reinicia o console e o client. O contêiner do client é preservado.
 
-Os tempos de desconexão e inatividade podem ser ajustados em **Editar perfil**. Sessões silenciosas podem atingir o limite de inatividade mesmo funcionando normalmente. Um jogo travado com o console ainda ativo pode passar despercebido. A central espaça reinícios e bloqueia a recuperação após três tentativas em 15 minutos, até rearmar a sessão.
+Os tempos de desconexão e inatividade podem ser ajustados em **Editar perfil**. Sessões silenciosas podem atingir o limite de inatividade mesmo funcionando normalmente. Um jogo travado com o console ainda ativo pode passar despercebido. A central confirma a janela antes de concluir a recuperação, aumenta a espera entre tentativas e bloqueia a recuperação após três tentativas em 15 minutos, até rearmar a sessão. A recuperação pode ser pausada no painel Monitoramento ou no menu Mais.
 
 Consulte o [guia de monitoramento](docs/OPENKORE.md) para detalhes e limites.
 
+## Interface e diagnóstico
+
+A Central usa tema escuro, busca de perfis, indicadores de estado e console recolhível junto ao client. Selecione um perfil em execução para abrir a sessão. O menu **Mais → Diagnóstico da sessão** mostra CPU, RAM privada, histórico e eventos de recuperação. O botão **Exportar JSON** salva uma cópia local quando solicitado.
+
+As métricas de processos são coletadas a cada 5 segundos. A medição opcional de GPU 3D consulta os contadores do Windows a cada 30 segundos e pode ser ativada no diagnóstico. O histórico guarda até 10 minutos e tem limite de tamanho. A opção Economia oculta a janela e registra esse estado nas amostras para comparação. O client pode continuar renderizando. Use o limite de FPS do jogo quando disponível.
+
+Em **Editar perfil**, habilite **Medir memória ao carregar plugins na próxima abertura** para estimar a variação de memória privada durante a carga de cada plugin. Consulte os resultados no diagnóstico. A estimativa inclui alocações compartilhadas e pode incluir cargas aninhadas. Ela não representa a memória retida exclusivamente por cada plugin. A medição é opcional e não desativa plugins.
+
 ## Janela e teclado
 
-Os clients permanecem incorporados ao trocar de sessão. **Economia** oculta a janela selecionada. Arraste as alças ↖ e ↘ para ajustar o tamanho proporcional ou use **Ajustar à área**.
+Os clients permanecem incorporados ao trocar de sessão. Arraste as alças ↖ e ↘ para ajustar o tamanho proporcional ou use **Ajustar à área**. **Focar client** direciona o teclado ao jogo. Se o client exigir uma janela de primeiro nível, use **Soltar janela**.
 
-Para direcionar o teclado ao client, selecione a sessão e use **Focar client**. Alguns modos gráficos ou de entrada exigem uma janela de primeiro nível. Use **Soltar janela** se o client continuar ignorando atalhos. A incorporação depende do suporte do client, das permissões e do DPI.
-
-Ocultar a janela pode reduzir o trabalho de apresentação, mas alguns clients continuam renderizando. Para limitar a renderização interna, use as opções gráficas e de FPS disponíveis no jogo.
+Na central, **Ctrl+F** busca perfis, **Ctrl + tecla de crase** recolhe ou expande o console e **F11** alterna a tela cheia. Use o botão **Sair da tela cheia** ou Esc quando o foco estiver no gerenciador. Os atalhos do jogo dependem do modo de entrada do client.
 
 ## Outros recursos
 

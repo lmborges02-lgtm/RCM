@@ -3,6 +3,8 @@ import base64
 import ctypes as C
 from ctypes import wintypes as W
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import queue
@@ -20,7 +22,7 @@ from session_center import SessionCenter
 BASE = Path(__file__).resolve().parent
 CONFIG = BASE / 'config.json'
 HIDDEN = 0x08000000
-VERSION = '0.3.0'
+VERSION = '0.4.0'
 
 
 def load_config(path=CONFIG):
@@ -215,6 +217,9 @@ class App:
     def __init__(self, root):
         self.root = root
         self.events = queue.Queue()
+        self.log_file = RotatingFileHandler(BASE / 'monitor.log', maxBytes=5 * 1024 * 1024,
+                                            backupCount=3, encoding='utf-8', delay=True)
+        self.log_file.setFormatter(logging.Formatter('%(asctime)s  %(message)s', '%Y-%m-%d %H:%M:%S'))
         self.notice_states = {}
         self.session_notice_states = {}
         self.discord = DiscordNotifier(lambda line: self.events.put(('log', line)))
@@ -226,11 +231,11 @@ class App:
         root.title('RO Monitor • Ragnarok Online')
         root.geometry(f"{min(1160, root.winfo_screenwidth() - 80)}x{min(900, root.winfo_screenheight() - 100)}")
         root.minsize(min(1000, root.winfo_screenwidth() - 60), min(690, root.winfo_screenheight() - 60))
-        self.colors = {'paper': '#F1F5F6', 'surface': '#FFFFFF', 'ink': '#152D33',
-                       'muted': '#4E676D', 'gold': '#CDA86B', 'line': '#CBD9DD', 'teal': '#11675F'}
+        self.colors = {'paper': '#102126', 'surface': '#192D32', 'ink': '#E3EEF0',
+                       'muted': '#A5BBC0', 'gold': '#CDA86B', 'line': '#345158', 'teal': '#176A61'}
         self.apply_theme()
         root.configure(background=self.colors['paper'])
-        header = tk.Frame(root, bg='#142E34', padx=24, pady=14); header.pack(fill='x')
+        self.header = header = tk.Frame(root, bg='#142E34', padx=24, pady=14); header.pack(fill='x')
         crest = tk.Canvas(header, width=48, height=48, bg='#142E34', highlightthickness=0)
         crest.pack(side='left', padx=(0, 12)); self.draw_crest(crest)
         crest.scale('all', 0, 0, .55, .55)
@@ -240,8 +245,8 @@ class App:
         self.phase = tk.Label(header, text='MONITOR PAUSADO', font=('Segoe UI', 10, 'bold'),
                               bg='#29454C', fg='#E4EFF1', padx=13, pady=8)
         self.phase.pack(side='right')
-        tk.Frame(root, bg='#288E80', height=3).pack(fill='x')
-        frame = ttk.Frame(root, padding=(24, 16)); frame.pack(fill='both', expand=True)
+        self.accent_line = tk.Frame(root, bg='#288E80', height=3); self.accent_line.pack(fill='x')
+        self.main_frame = frame = ttk.Frame(root, padding=(24, 16)); frame.pack(fill='both', expand=True)
         frame.columnconfigure(0, weight=1); frame.rowconfigure(1, weight=1)
         overview = ttk.Frame(frame); overview.grid(row=0, column=0, sticky='ew', pady=(0, 16))
         self.counts = {}
@@ -292,12 +297,12 @@ class App:
                                          style='SurfaceMuted.TLabel', wraplength=940)
         self.selection_info.grid(row=2, column=0, sticky='w', pady=(12, 0))
         ttk.Label(history_panel, text='Diário de eventos', style='Section.TLabel').pack(anchor='w')
-        ttk.Label(history_panel, text='Falhas e reinícios desta sessão. O histórico completo é salvo em monitor.log.',
+        ttk.Label(history_panel, text='Falhas e reinícios desta sessão. O arquivo monitor.log é rotacionado por tamanho.',
                   style='SurfaceMuted.TLabel').pack(anchor='w', pady=(4, 12))
         log_frame = ttk.Frame(history_panel, style='Surface.TFrame'); log_frame.pack(fill='both', expand=True)
         self.log = tk.Text(log_frame, height=5, font=('Consolas', 11), state='disabled', wrap='word',
-                           background='#F3F8F9', foreground='#263E41', relief='flat', padx=12, pady=12,
-                           highlightthickness=1, highlightbackground='#CBD9DD', selectbackground='#234C50', selectforeground='white')
+                           background='#132329', foreground='#E5F1F2', relief='flat', padx=12, pady=12,
+                           highlightthickness=1, highlightbackground='#345158', selectbackground='#234C50', selectforeground='white')
         self.log.pack(side='left', fill='both', expand=True)
         log_scroll = ttk.Scrollbar(log_frame, command=self.log.yview); log_scroll.pack(side='right', fill='y')
         self.log.configure(yscrollcommand=log_scroll.set)
@@ -353,7 +358,8 @@ class App:
         ttk.Button(monitor_actions, text='Abrir central',
                    command=lambda: self.tabs.select(self.session_center)).pack(side='left', padx=8)
         self.session_center = SessionCenter(self.tabs, BASE, resolve, argv, self.items,
-                                            monitor_update=self.update_session_monitor)
+                                            monitor_update=self.update_session_monitor,
+                                            focus_mode_update=self.set_focus_mode)
         self.tabs.add(self.session_center, text='Central de sessões')
         self.tabs.insert(1, self.session_center)
         self.tabs.select(self.session_center)
@@ -365,6 +371,17 @@ class App:
         self.tabs.bind('<<NotebookTabChanged>>', update_section)
         self.refresh(); root.after(150, self.drain)
         root.protocol('WM_DELETE_WINDOW', self.close)
+
+    def set_focus_mode(self, enabled):
+        if enabled:
+            self.header.pack_forget(); self.accent_line.pack_forget()
+            self.main_frame.configure(padding=2)
+            self.tabs.configure(style='Focus.TNotebook')
+        else:
+            self.header.pack(fill='x', before=self.main_frame)
+            self.accent_line.pack(fill='x', before=self.main_frame)
+            self.main_frame.configure(padding=(24, 16))
+            self.tabs.configure(style='TNotebook')
 
     def update_session_monitor(self, rows, event=None):
         if event:
@@ -391,8 +408,11 @@ class App:
             else:
                 self.monitor_table.insert('', 'end', iid=row['id'], values=values)
         active = sum(not row['paused'] and not row['locked'] for row in rows)
-        self.phase.configure(text=f'MONITORANDO {active}' if active else 'SEM MONITOR ATIVO',
-                             bg='#31584B' if active else '#29454C', fg='#E4EFF1')
+        online = sum(row['state'] == 'online' and not row['locked'] for row in rows)
+        attention = len(rows) - online
+        self.phase.configure(text=f'{len(rows)} SESSÕES  ·  {online} ONLINE  ·  {attention} ATENÇÃO'
+                             if rows else 'SEM SESSÕES ATIVAS',
+                             bg='#624B32' if attention else '#31584B' if active else '#29454C', fg='#E4EFF1')
 
     def build_discord_tab(self):
         panel = ttk.Frame(self.tabs, padding=20)
@@ -446,41 +466,47 @@ class App:
         style.configure('Surface.TLabel', background=c['surface'], foreground=c['ink'])
         style.configure('Muted.TLabel', foreground=c['muted'])
         style.configure('SurfaceMuted.TLabel', background=c['surface'], foreground=c['muted'])
-        style.configure('Section.TLabel', font=('Segoe UI', 15, 'bold'), background=c['surface'])
-        style.configure('TButton', background='#F5F9FA', foreground=c['ink'], bordercolor='#A9BEC2',
-                         lightcolor='#F5F9FA', darkcolor='#F5F9FA', padding=(12, 8), focuscolor=c['teal'])
-        style.map('TButton', background=[('disabled', '#ECF1F2'), ('pressed', '#D8EBEB'), ('active', '#E6F2F2')],
-                  foreground=[('disabled', '#687B80')])
-        style.configure('TMenubutton', background='#F5F9FA', foreground=c['ink'], bordercolor='#A9BEC2',
-                        lightcolor='#F5F9FA', darkcolor='#F5F9FA', padding=(12, 8))
-        style.map('TMenubutton', background=[('disabled', '#ECF1F2'), ('active', '#E6F2F2')],
-                  foreground=[('disabled', '#687B80')], bordercolor=[('focus', c['teal'])])
+        style.configure('Section.TLabel', font=('Segoe UI', 15, 'bold'), background=c['paper'],
+                        foreground=c['ink'])
+        style.configure('TButton', background='#243B41', foreground=c['ink'], bordercolor=c['line'],
+                        lightcolor='#30484E', darkcolor='#243B41', padding=(10, 7), focuscolor=c['gold'])
+        style.map('TButton', background=[('disabled', '#1B2C31'), ('pressed', '#305057'), ('active', '#30484E')],
+                  foreground=[('disabled', '#71858A')])
+        style.configure('TMenubutton', background='#243B41', foreground=c['ink'], bordercolor=c['line'],
+                        lightcolor='#30484E', darkcolor='#243B41', padding=(10, 7))
+        style.map('TMenubutton', background=[('active', '#30484E')])
         style.configure('Primary.TButton', background=c['teal'], foreground='white', bordercolor=c['teal'],
-                         lightcolor=c['teal'], darkcolor=c['teal'], font=('Segoe UI', 10, 'bold'), focuscolor='#C7FFF4')
-        style.map('Primary.TButton', background=[('disabled', '#ECF1F2'), ('pressed', '#094C46'), ('active', '#0B5A52')],
-                  foreground=[('disabled', '#687B80'), ('!disabled', 'white')])
+                        lightcolor=c['teal'], darkcolor=c['teal'], font=('Segoe UI', 10, 'bold'))
+        style.map('Primary.TButton', background=[('disabled', '#1B2C31'), ('active', '#218174')],
+                  foreground=[('disabled', '#71858A'), ('!disabled', 'white')])
         style.configure('Treeview', background=c['surface'], fieldbackground=c['surface'], foreground=c['ink'],
-                         rowheight=34, bordercolor=c['line'], lightcolor=c['line'], darkcolor=c['line'], font=('Segoe UI', 10))
-        style.configure('Treeview.Heading', font=('Segoe UI', 9, 'bold'), background='#E7F0F2', foreground=c['ink'],
-                         padding=(9, 8), bordercolor=c['line'], relief='flat')
+                        rowheight=32, bordercolor=c['line'], font=('Segoe UI', 10))
+        style.configure('Treeview.Heading', font=('Segoe UI', 9, 'bold'), background='#243B41',
+                        foreground=c['muted'], padding=(9, 8), bordercolor=c['line'])
         style.map('Treeview', background=[('selected', c['teal'])], foreground=[('selected', 'white')])
-        style.map('Treeview.Heading', background=[('active', '#E7F0F2')])
+        style.map('Treeview.Heading', background=[('active', '#30484E')])
         style.configure('TNotebook', background=c['paper'], bordercolor=c['line'], tabmargins=(0, 0, 0, 0))
-        style.configure('TNotebook.Tab', padding=(17, 10), background='#E5EEF0', foreground=c['muted'],
-                        bordercolor=c['line'], focuscolor=c['teal'], font=('Segoe UI', 10, 'bold'))
-        style.map('TNotebook.Tab', background=[('selected', c['teal']), ('active', '#D8EBEB')],
-                  foreground=[('selected', 'white')], focuscolor=[('selected', 'white')],
-                  padding=[('selected', (17, 10)), ('!selected', (17, 10))])
+        style.layout('Focus.TNotebook.Tab', [])
+        style.configure('TNotebook.Tab', padding=(15, 9), background='#20363C', foreground=c['muted'],
+                        bordercolor=c['line'], font=('Segoe UI', 10, 'bold'))
+        style.map('TNotebook.Tab', background=[('selected', c['teal']), ('active', '#30484E')],
+                  foreground=[('selected', 'white')])
         for widget in ('TEntry', 'TCombobox', 'TSpinbox'):
-            style.configure(widget, fieldbackground=c['surface'], foreground=c['ink'], bordercolor='#A9BEC2',
-                            padding=7, arrowcolor=c['teal'])
-            style.map(widget, fieldbackground=[('disabled', '#ECF1F2'), ('readonly', c['surface'])],
-                      bordercolor=[('focus', c['teal'])])
-        self.root.option_add('*TCombobox*Listbox.font', '{Segoe UI} 11')
+            style.configure(widget, fieldbackground='#192D32', foreground=c['ink'], bordercolor=c['line'],
+                            padding=6, arrowcolor=c['gold'])
+            style.map(widget, fieldbackground=[('readonly', '#192D32'), ('disabled', '#203036')],
+                      foreground=[('readonly', c['ink'])], bordercolor=[('focus', c['teal'])])
+        self.root.option_add('*TCombobox*Listbox.font', '{Segoe UI} 10')
+        self.root.option_add('*TCombobox*Listbox.background', '#192D32')
+        self.root.option_add('*TCombobox*Listbox.foreground', c['ink'])
         self.root.option_add('*TCombobox*Listbox.selectBackground', c['teal'])
-        self.root.option_add('*TCombobox*Listbox.selectForeground', 'white')
-        style.configure('TCheckbutton', padding=6)
-        style.configure('Vertical.TScrollbar', background='#CFDEE1', troughcolor=c['paper'], bordercolor=c['line'], arrowsize=14)
+        self.root.option_add('*Menu.background', '#243B41')
+        self.root.option_add('*Menu.foreground', c['ink'])
+        self.root.option_add('*Menu.activeBackground', c['teal'])
+        self.root.option_add('*Menu.activeForeground', 'white')
+        style.configure('TCheckbutton', padding=5)
+        style.configure('Vertical.TScrollbar', background='#345158', troughcolor=c['paper'],
+                        bordercolor=c['line'], arrowsize=14)
 
     @staticmethod
     def draw_crest(canvas):
@@ -603,8 +629,9 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def drain(self):
-        while not self.events.empty():
-            event = self.events.get()
+        for _ in range(200):
+            try: event = self.events.get_nowait()
+            except queue.Empty: break
             if event[0] == 'status':
                 if self.table.exists(str(event[1])):
                     self.table.set(str(event[1]), 'status', event[2])
@@ -616,8 +643,10 @@ class App:
                         self.discord.notify(f"{self.items[event[1]]['name']}: {category}.")
             elif event[0] == 'log':
                 line = time.strftime('%H:%M:%S') + '  ' + event[1] + '\n'
-                self.log.config(state='normal'); self.log.insert('end', line); self.log.see('end'); self.log.config(state='disabled')
-                with (BASE / 'monitor.log').open('a', encoding='utf-8') as stream: stream.write(time.strftime('%Y-%m-%d ') + line)
+                self.log.config(state='normal'); self.log.insert('end', line)
+                if int(self.log.index('end-1c').split('.')[0]) > 2000: self.log.delete('1.0', 'end-1500l')
+                self.log.see('end'); self.log.config(state='disabled')
+                self.log_file.handle(logging.LogRecord('monitor', logging.INFO, '', 0, event[1], (), None))
             elif event[0] == 'notice':
                 self.discord.notify(f"{self.items[event[1]]['name']}: tentativa de reinício por {event[2]}.")
             elif event[0] == 'error':
@@ -661,7 +690,7 @@ class App:
 
     def close(self):
         if not self.session_center.shutdown(): return
-        self.stop.set(); self.discord.close(); self.root.destroy()
+        self.stop.set(); self.discord.close(); self.log_file.close(); self.root.destroy()
 
     def run(self):
         states = {}; targets = {}

@@ -2,6 +2,12 @@
 
 ## Não lançado
 
+- Tema escuro, busca de perfis, console recolhível e tela cheia.
+- Diagnóstico de CPU, memória, GPU opcional e estimativa de carga de plugins.
+- Recuperação com confirmação de janela, espera progressiva e linha do tempo.
+- Saída de console limitada, atualização em lotes e rotação do diário.
+- Notificações de janelas com consulta periódica de reserva.
+
 - Monitoramento automático das sessões vinculadas pelo status do console GordoKore.
 - Recuperação do client no mesmo contêiner, com escalonamento para console e client.
 - Foco do teclado para o client selecionado e painel de monitoramento por sessão.

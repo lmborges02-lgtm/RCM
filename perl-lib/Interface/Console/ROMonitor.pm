@@ -8,6 +8,7 @@ use Time::HiRes qw(time sleep);
 use I18N qw(UTF8ToString);
 use IO::Handle;
 use Encode ();
+use JSON::PP ();
 
 sub new {
     my ($class) = @_;
@@ -22,8 +23,47 @@ sub new {
         or die "GetStdHandle unavailable: $^E";
     my $peek = Win32::API->new('kernel32', 'PeekNamedPipe', 'NNNNPN', 'I')
         or die "PeekNamedPipe unavailable: $^E";
-    return bless { handle => $get->Call(4294967286), input => $input, output => $output, peek => $peek, buffer => '',
+    my $self = bless { handle => $get->Call(4294967286), input => $input, output => $output, peek => $peek, buffer => '',
                    telemetry => $ENV{RO_MONITOR_STATUS}, sequence => 0, activity => 0, errors => 0 }, $class;
+    $self->install_plugin_profiler if $ENV{RO_MONITOR_PROFILE_PLUGINS};
+    return $self;
+}
+
+sub install_plugin_profiler {
+    my ($self) = @_;
+    # Diagnóstico opcional para a próxima inicialização. Não altera a seleção de plugins.
+    my $ok = eval {
+        require Plugins;
+        my $original = \&Plugins::load;
+        my $current = Win32::API->new('kernel32', 'GetCurrentProcess', '', 'N') or die;
+        my $memory = Win32::API->new('psapi', 'GetProcessMemoryInfo', 'NPN', 'I') or die;
+        my $handle = $current->Call();
+        my $sample = sub {
+            my $buffer = pack('L11', 44, (0) x 10);
+            return undef unless $memory->Call($handle, $buffer, 44);
+            return (unpack('L11', $buffer))[10];
+        };
+        die "Memory sampling unavailable" unless defined $sample->();
+        my $records = {};
+        {
+            no warnings 'redefine';
+            *Plugins::load = sub {
+                my $before = $sample->();
+                my $result = $original->(@_);
+                my $after = $sample->();
+                if (defined($before) && defined($after)) {
+                    my $name = defined($_[0]) ? $_[0] : 'desconhecido';
+                    $name =~ s/.*[\\\/]//;
+                    $name = substr($name, 0, 80);
+                    $records->{$name} = ($records->{$name} || 0) + $after - $before;
+                }
+                return $result;
+            };
+        }
+        $self->{plugin_memory} = $records;
+        1;
+    };
+    $self->{plugin_profile_unavailable} = 1 unless $ok;
 }
 
 sub emit_status {
@@ -45,8 +85,31 @@ sub emit_status {
     my $activity = $self->{activity};
     my $errors = $self->{errors};
     my $output = $self->{output};
+    unless ($ENV{RO_MONITOR_DIAGNOSTICS}) {
+        print {$output} "\x1eRCM_STATUS " .
+            qq({"version":1,"phase":"$phase","state":"$state","sequence":$sequence,"activity":$activity,"errors":$errors}) . "\x1f";
+        return;
+    }
+    my @loaded;
+    {
+        no warnings 'once';
+        @loaded = map { $_->{name} } grep { ref($_) eq 'HASH' && defined($_->{name}) } @Plugins::plugins;
+    }
+    my $memory = $self->{plugin_memory};
+    my %largest;
+    if ($memory) {
+        my @names = sort { $memory->{$b} <=> $memory->{$a} } keys %$memory;
+        splice(@names, 30) if @names > 30;
+        @largest{@names} = @{$memory}{@names};
+    }
+    my $extra = JSON::PP::encode_json({
+        plugins => [map { substr($_, 0, 60) } @loaded[0 .. ($#loaded < 31 ? $#loaded : 31)]],
+        plugin_memory => $memory ? \%largest : undef,
+        plugin_profile_unavailable => $self->{plugin_profile_unavailable} ? 1 : 0,
+    });
+    $extra =~ s/^\{//;
     print {$output} "\x1eRCM_STATUS " .
-        qq({"version":1,"phase":"$phase","state":"$state","sequence":$sequence,"activity":$activity,"errors":$errors}) . "\x1f";
+        qq({"version":1,"phase":"$phase","state":"$state","sequence":$sequence,"activity":$activity,"errors":$errors,) . $extra . "\x1f";
 }
 
 sub getInput {

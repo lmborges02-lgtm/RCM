@@ -30,17 +30,25 @@ class ConsoleStream:
             end = self.pending.find(END, start + len(PREFIX))
             if end < 0:
                 self.pending = self.pending[start:]
-                if len(self.pending) > 4096:
+                if len(self.pending) > 32768:
                     visible.append(self.pending); self.pending = ''
                 break
             raw = self.pending[start + len(PREFIX):end]
             self.pending = self.pending[end + 1:]
+            if len(raw) > 32768: continue
             try:
                 data = json.loads(raw)
                 if (data.get('version') == 1 and data.get('state') in ('online', 'offline', 'unknown')
                     and data.get('phase') in ('starting', 'ready')
                     and type(data.get('sequence')) is int and data['sequence'] >= 0
                     and type(data.get('activity')) is int and data['activity'] >= 0):
+                    if 'plugins' in data:
+                        plugins = data['plugins']
+                        data['plugins'] = [p[:80] for p in plugins[:64] if isinstance(p, str)] if isinstance(plugins, list) else []
+                    memory = data.get('plugin_memory')
+                    if memory is not None:
+                        data['plugin_memory'] = ({str(k)[:80]: v for k, v in list(memory.items())[:30]
+                                                  if type(v) is int} if isinstance(memory, dict) else None)
                     reports.append(data)
             except (ValueError, TypeError, AttributeError): pass
         return ''.join(visible), reports
@@ -81,6 +89,10 @@ class ConsoleWatch:
     last_error_at: float | None = None
     detail: str = 'Aguardando status do console'
     pending: bool = False
+    window_ready: bool | None = None
+    client_exited: bool = False
+    next_attempt_at: float = 0
+    recover_idle: bool = True
 
     def receive(self, report, now):
         if self.report and report['sequence'] <= self.report['sequence']:
@@ -112,6 +124,7 @@ class ConsoleWatch:
             self.offline_at = self.incident = self.client_action_at = None
             self.locked = self.pending = False
             self.actions.clear()
+            self.next_attempt_at = 0
             self.error_events.clear(); self.last_error_at = None
         self.detail = 'Pausado' if self.paused else 'Aguardando status'
         return self.paused
@@ -126,6 +139,7 @@ class ConsoleWatch:
 
     def action_started(self, action, reason, now):
         self.actions.append(now)
+        self.next_attempt_at = now + min(600, self.config.cooldown * 2 ** (len(self.actions) - 1))
         self.pending = True
         self.detail = 'Reiniciando client' if action == 'client' else 'Reiniciando console e client'
         if action == 'client':
@@ -149,6 +163,9 @@ class ConsoleWatch:
         if self.locked or self.pending: return None
         while self.actions and now - self.actions[0] >= self.config.action_window:
             self.actions.popleft()
+        if self.console_closed:
+            self.detail = 'Console encerrado'
+            return self._action('pair', 'console encerrado', now)
         if self.incident and self.client_action_at is not None:
             fresh_online = (self.report and self.report['state'] == 'online'
                             and self.last_report is not None
@@ -158,7 +175,7 @@ class ConsoleWatch:
                 self.report and self.report['activity'] > self.baseline_activity)
             if self.incident == 'erros repetidos no console':
                 active = self.last_error_at is not None and now - self.last_error_at >= 30
-            if fresh_online and active:
+            if fresh_online and active and self.window_ready is not False:
                 self.incident = self.client_action_at = None
                 self.started = now
                 self.offline_at = None
@@ -170,10 +187,10 @@ class ConsoleWatch:
             return self._action('pair', self.incident, now)
 
         reason = None
-        if self.console_closed:
-            reason = 'console encerrado'
-            return self._action('pair', reason, now)
-        if self.last_report is None:
+        if self.client_exited:
+            self.detail = 'Client encerrado'
+            reason = 'client encerrado'
+        elif self.last_report is None:
             self.detail = 'Aguardando status do console'
             if now - self.started >= self.config.startup: reason = 'console sem status'
         elif now - self.last_report > self.config.stale:
@@ -188,8 +205,12 @@ class ConsoleWatch:
             reason = 'erros repetidos no console'
         elif self.report['state'] == 'online':
             idle = now - (self.activity_at if self.activity_at is not None else now)
-            self.detail = f'Online · sem atividade há {int(idle)} s'
-            if idle >= self.config.idle: reason = 'inatividade'
+            if self.window_ready is False:
+                self.detail = 'Online · aguardando janela do client'
+                if now - self.started >= max(30, self.config.startup): reason = 'janela indisponível'
+            else:
+                self.detail = f'Online · console silencioso há {int(idle)} s' if idle >= 30 else 'Online · conectado'
+                if self.recover_idle and idle >= self.config.idle: reason = 'inatividade'
         elif self.report['state'] == 'offline':
             elapsed = now - (self.offline_at if self.offline_at is not None else now)
             self.detail = f'Offline há {int(elapsed)} s'
@@ -199,7 +220,7 @@ class ConsoleWatch:
             self.detail = 'Estado desconhecido no console'
             if now - self.started >= self.config.startup: reason = 'estado desconhecido persistente'
         if not reason: return None
-        if self.actions and now - self.actions[-1] < self.config.cooldown:
+        if now < self.next_attempt_at or (self.actions and now - self.actions[-1] < self.config.cooldown):
             self.detail = 'Aguardando intervalo entre tentativas'; return None
         return self._action('client', reason, now)
 

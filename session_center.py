@@ -17,6 +17,10 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from session_layout import SessionSelector, ClientViewport
 from session_monitor import ConsoleStream, ConsoleWatch, profile_config
+from session_io import ConsoleOutputBuffer
+from session_metrics import process_sample, gpu_3d_samples
+from session_windows import WindowEvents
+from collections import deque
 import uuid
 
 
@@ -104,6 +108,7 @@ def prepare_kore_command(command, base):
     argv[-1] = '--interface=Console::ROMonitor'
     env = env.copy()
     env['RO_MONITOR_STATUS'] = '1'
+    env['RO_MONITOR_DIAGNOSTICS'] = '1'
     env['PERL5LIB'] = os.pathsep.join(filter(None, [str(library), env.get('PERL5LIB', '')]))
     return argv, cwd, env
 
@@ -210,22 +215,35 @@ class WindowHost:
 
 
 class SessionCenter(ttk.Frame):
-    def __init__(self, parent, base, resolve_shortcut, split_args, monitor_items, monitor_update=None):
+    def __init__(self, parent, base, resolve_shortcut, split_args, monitor_items, monitor_update=None,
+                 focus_mode_update=None):
         super().__init__(parent, padding=16)
         self.path = Path(base) / 'session-profiles.json'
         self.resolve_shortcut = resolve_shortcut
         self.split_args = split_args
         self.monitor_items = monitor_items
         self.sessions = {}
-        self.events = queue.Queue()
+        self.events = ConsoleOutputBuffer()
         self.console_handles = queue.Queue()
         self.status_events = queue.Queue()
         self.monitor_update = monitor_update
+        self.focus_mode_update = focus_mode_update
         self.events_to_app = queue.Queue()
         self.recoveries = {}
         self.next_recovery_at = 0
         self.recovery_spacing = 15
         self.last_monitor_refresh = 0
+        self.metrics_events = queue.Queue()
+        self.metrics_next = 0
+        self.metrics_busy = False
+        self.metrics_previous = {}
+        self.metrics = {}
+        self.metrics_history = deque(maxlen=3840)
+        self.gpu_metrics = False
+        self.dock_frames = {}
+        self.dock_open = True
+        self.focus_mode = False
+        self.window_events = WindowEvents()
         self.host = WindowHost()
         self.closed = False
         self.load_error = None
@@ -236,37 +254,89 @@ class SessionCenter(ttk.Frame):
             self.load_error = str(exc)
         self.columnconfigure(1, weight=1)
         self.rowconfigure(1, weight=1)
-        ttk.Label(self, text='Central de sessões', style='Section.TLabel').grid(row=0, column=0, columnspan=2, sticky='w', pady=(0, 12))
-        sidebar = ttk.Frame(self, width=245)
-        sidebar.grid(row=1, column=0, sticky='ns', padx=(0, 14))
-        ttk.Label(sidebar, text='Perfis locais').pack(anchor='w', pady=(0, 6))
+        self.title_label = ttk.Label(self, text='Central de sessões', style='Section.TLabel')
+        self.title_label.grid(row=0, column=0, columnspan=2, sticky='w', pady=(0, 12))
+        self.sidebar = sidebar = ttk.Frame(self, width=270)
+        sidebar.grid(row=1, column=0, sticky='nsew', padx=(0, 14))
+        ttk.Label(sidebar, text='Sessões e perfis', style='Section.TLabel').pack(anchor='w', pady=(0, 8))
+        ttk.Label(sidebar, text='Buscar perfil', style='Muted.TLabel').pack(anchor='w')
+        self.search = tk.StringVar()
+        self.search_entry = ttk.Entry(sidebar, textvariable=self.search)
+        self.search_entry.pack(fill='x', pady=(0, 8))
+        self.search_entry.insert(0, '')
+        self.search.trace_add('write', lambda *_: self.refresh())
+        ttk.Label(sidebar, text='PERFIS LOCAIS', style='Muted.TLabel').pack(anchor='w', pady=(0, 5))
         list_area = ttk.Frame(sidebar); list_area.pack(fill='both', expand=True)
-        self.listbox = tk.Listbox(list_area, width=32, height=10, exportselection=False,
+        self.listbox = tk.Listbox(list_area, width=34, height=10, exportselection=False,
+                                  bg='#192D32', fg='#E3EEF0', selectbackground='#176A61',
+                                  selectforeground='white', highlightthickness=1,
+                                  highlightbackground='#345158', relief='flat',
                                   font=('Segoe UI', 10), activestyle='none')
-        self.listbox.pack(side='left', fill='both', expand=True)
+        list_area.columnconfigure(0, weight=1); list_area.rowconfigure(0, weight=1)
+        self.listbox.grid(row=0, column=0, sticky='nsew')
         scroll = ttk.Scrollbar(list_area, orient='vertical', command=self.listbox.yview)
-        scroll.pack(side='right', fill='y'); self.listbox.configure(yscrollcommand=scroll.set)
+        scroll.grid(row=0, column=1, sticky='ns'); self.listbox.configure(yscrollcommand=scroll.set)
+        horizontal = ttk.Scrollbar(list_area, orient='horizontal', command=self.listbox.xview)
+        horizontal.grid(row=1, column=0, sticky='ew')
+        self.listbox.configure(xscrollcommand=horizontal.set)
         self.listbox.bind('<Double-1>', lambda _: self.launch())
-        for label, action in [('Abrir sessão', self.launch), ('Novo perfil', self.edit),
-                              ('Editar perfil', lambda: self.edit(True)), ('Excluir perfil', self.delete),
-                              ('Importar clients monitorados', self.import_clients)]:
-            ttk.Button(sidebar, text=label, command=action).pack(fill='x', pady=(5, 0))
+        self.listbox.bind('<<ListboxSelect>>', self.select_profile_session)
+        ttk.Button(sidebar, text='Abrir sessão', style='Primary.TButton', command=self.launch).pack(fill='x', pady=(8, 4))
+        actions = ttk.Frame(sidebar); actions.pack(fill='x')
+        ttk.Button(actions, text='+ Perfil', command=self.edit).pack(side='left', fill='x', expand=True)
+        ttk.Button(actions, text='Editar', command=lambda: self.edit(True)).pack(side='left', fill='x', expand=True, padx=4)
+        more = ttk.Menubutton(actions, text='⋯', width=3)
+        menu = tk.Menu(more, tearoff=False)
+        menu.add_command(label='Excluir perfil', command=self.delete)
+        menu.add_command(label='Importar clients monitorados', command=self.import_clients)
+        more.configure(menu=menu); more.pack(side='left')
         right = ttk.Frame(self)
         right.grid(row=1, column=1, sticky='nsew')
         right.columnconfigure(0, weight=1); right.rowconfigure(1, weight=1)
         bar = ttk.Frame(right); bar.grid(row=0, column=0, sticky='ew', pady=(0, 8))
-        ttk.Button(bar, text='Focar client', command=self.focus_selected).pack(side='left')
+        ttk.Button(bar, text='Focar client', style='Primary.TButton', command=self.focus_selected).pack(side='left')
         ttk.Button(bar, text='Economia', command=self.economy_selected).pack(side='left')
         ttk.Button(bar, text='Ajustar à área', command=self.fit_selected).pack(side='left', padx=6)
         ttk.Button(bar, text='Soltar janela', command=self.detach_selected).pack(side='left', padx=6)
-        ttk.Button(bar, text='Encerrar sessão', command=self.stop_selected).pack(side='left', padx=6)
+        options = ttk.Menubutton(bar, text='Mais ▾')
+        options_menu = tk.Menu(options, tearoff=False)
+        options_menu.add_command(label='Tela cheia (F11)', command=self.toggle_focus_mode)
+        options_menu.add_command(label='Diagnóstico da sessão', command=self.show_diagnostics)
+        options_menu.add_command(label='Pausar / retomar recuperação', command=self.toggle_current_watch)
+        options_menu.add_command(label='Encerrar sessão', command=self.stop_selected)
+        options.configure(menu=options_menu); options.pack(side='left', padx=6)
+        self.resource_label = ttk.Label(bar, text='CPU —  ·  RAM —', style='Muted.TLabel')
+        self.resource_label.pack(side='right', padx=4)
+        self.state_label = ttk.Label(bar, text='', style='Muted.TLabel')
+        self.state_label.pack(side='right', padx=8)
+        self.fullscreen_button = ttk.Button(bar, text='Tela cheia', command=self.toggle_focus_mode)
+        self.fullscreen_button.pack(side='left', padx=4)
         self.tabs = SessionSelector(right)
-        self.tabs.on_select = self.present_sessions
+        self.tabs.on_select = self.on_session_selected
         self.tabs.on_user_select = lambda: self.after_idle(self.focus_selected)
         self.tabs.grid(row=1, column=0, sticky='nsew')
+        self.dock = ttk.Frame(right, padding=(8, 5))
+        self.dock.grid(row=2, column=0, sticky='ew', pady=(6, 0))
+        self.dock.columnconfigure(0, weight=1)
+        dock_header = ttk.Frame(self.dock); dock_header.grid(row=0, column=0, sticky='ew')
+        self.dock_title = ttk.Label(dock_header, text='Console GordoKore')
+        self.dock_title.pack(side='left')
+        self.dock_button = ttk.Button(dock_header, text='Recolher ▾', command=self.toggle_dock)
+        self.dock_button.pack(side='right')
+        self.dock_body = ttk.Frame(self.dock, height=185)
+        self.dock_body.grid(row=1, column=0, sticky='ew')
+        self.dock_body.grid_propagate(False)
+        self.dock_body.columnconfigure(0, weight=1); self.dock_body.rowconfigure(0, weight=1)
+        self.dock.grid_remove()
         self.hint = ttk.Label(right, text='Abra um perfil para iniciar uma sessão.', wraplength=550)
-        self.hint.grid(row=2, column=0, sticky='w', pady=(8, 0))
+        self.hint.grid(row=3, column=0, sticky='w', pady=(8, 0))
         self.refresh()
+        top = self.winfo_toplevel()
+        self.shortcut_bindings = []
+        for sequence, callback in [('<Control-f>', self.focus_search), ('<Control-grave>', self.toggle_dock),
+                                   ('<F11>', self.toggle_focus_mode), ('<Escape>', self.exit_focus_mode)]:
+            binding = top.bind(sequence, lambda e, cb=callback: self.shortcut(cb), add='+')
+            self.shortcut_bindings.append((sequence, binding))
         if self.load_error:
             self.after(300, lambda: messagebox.showerror('Perfis', self.load_error, parent=self))
         self.tick_after = self.after(150, self.tick)
@@ -275,21 +345,78 @@ class SessionCenter(ttk.Frame):
     def on_destroy(self, event):
         if event.widget is self:
             self.closed = True
+            self.window_events.close()
+            for sequence, binding in self.shortcut_bindings:
+                self.winfo_toplevel().unbind(sequence, binding)
             if self.tick_after:
                 self.after_cancel(self.tick_after)
                 self.tick_after = None
 
     def refresh(self):
+        selected = self.selected()
+        selected_id = selected['id'] if selected else None
+        query = self.search.get().strip().casefold()
+        self.visible_profiles = [p for p in self.profiles if query in p['name'].casefold()]
         self.listbox.delete(0, 'end')
-        for p in self.profiles:
+        for index, p in enumerate(self.visible_profiles):
             session = self.sessions.get(p['id'])
             running = session and session['proc'].poll() is None
             mark = '●' if running else '○'
-            self.listbox.insert('end', f"{mark} {p['name']} · {'Client' if p['kind'] == 'client' else 'Console'}")
+            self.listbox.insert('end', f"{mark} {p['name']}")
+            if running: self.listbox.itemconfigure(index, foreground='#70D5B9')
+            if p['id'] == selected_id: self.listbox.selection_set(index)
 
     def selected(self):
         sel = self.listbox.curselection()
-        return self.profiles[sel[0]] if sel else None
+        profiles = getattr(self, 'visible_profiles', self.profiles)
+        return profiles[sel[0]] if sel and sel[0] < len(profiles) else None
+
+    def select_profile_session(self, _=None):
+        profile = self.selected()
+        session = self.sessions.get(profile['id']) if profile else None
+        if session:
+            self.tabs.select(session['page'])
+            self.after_idle(self.focus_selected)
+
+    def on_session_selected(self):
+        self.present_sessions()
+        ident, session = self.current()
+        if session and session.get('group'): ident = session['group']
+        index = next((i for i, p in enumerate(self.visible_profiles) if p['id'] == ident), None)
+        if index is not None:
+            self.listbox.selection_clear(0, 'end')
+            self.listbox.selection_set(index); self.listbox.see(index)
+
+    def shortcut(self, callback):
+        if self.winfo_viewable():
+            callback()
+            return 'break'
+
+    def focus_search(self):
+        if not self.focus_mode: self.search_entry.focus_set()
+
+    def toggle_dock(self):
+        self.dock_open = not self.dock_open
+        self.dock_button.configure(text='Recolher ▾' if self.dock_open else 'Expandir ▴')
+        self.dock_body.grid() if self.dock_open else self.dock_body.grid_remove()
+
+    def toggle_focus_mode(self):
+        self.focus_mode = not self.focus_mode
+        top = self.winfo_toplevel()
+        top.attributes('-fullscreen', self.focus_mode)
+        if self.focus_mode:
+            self.sidebar.grid_remove(); self.title_label.grid_remove()
+            self.configure(padding=4)
+        else:
+            self.sidebar.grid(); self.title_label.grid()
+            self.configure(padding=16)
+        self.fullscreen_button.configure(text='Sair da tela cheia' if self.focus_mode else 'Tela cheia')
+        if self.focus_mode_update: self.focus_mode_update(self.focus_mode)
+        self.present_sessions()
+        self.hint.configure(text='F11 ou Esc para sair da tela cheia.' if self.focus_mode else 'Tela cheia desativada.')
+
+    def exit_focus_mode(self):
+        if self.focus_mode: self.toggle_focus_mode()
 
     def persist(self, profiles):
         if self.load_error:
@@ -374,6 +501,8 @@ class SessionCenter(ttk.Frame):
             except ValueError:
                 messagebox.showerror('Monitoramento', 'Offline: 15–600 s. Inatividade: 60–3600 s.', parent=dialog); return
             q['monitor_offline_seconds'], q['monitor_idle_seconds'] = off, inactive
+            q['monitor_recover_idle'] = recover_idle.get()
+            q['monitor_profile_plugins'] = profile_plugins.get()
             if q['kind'] == 'client' and kore_shortcut.get().strip():
                 if not kore_profile.get():
                     messagebox.showerror('GordoKore', 'Selecione o perfil do GordoKore.', parent=dialog); return
@@ -391,7 +520,13 @@ class SessionCenter(ttk.Frame):
         ttk.Spinbox(panel, from_=15, to=600, textvariable=offline, width=10).grid(row=10, column=1, sticky='w')
         ttk.Label(panel, text='Inatividade no console (s)').grid(row=11, column=0, sticky='w', pady=5)
         ttk.Spinbox(panel, from_=60, to=3600, textvariable=idle, width=10).grid(row=11, column=1, sticky='w')
-        ttk.Button(panel, text='Salvar', command=save).grid(row=12, column=2, sticky='e')
+        recover_idle = tk.BooleanVar(value=p.get('monitor_recover_idle', True))
+        profile_plugins = tk.BooleanVar(value=p.get('monitor_profile_plugins', False))
+        ttk.Checkbutton(panel, text='Recuperar por inatividade do console', variable=recover_idle).grid(
+            row=12, column=0, columnspan=3, sticky='w', pady=4)
+        ttk.Checkbutton(panel, text='Medir memória ao carregar plugins na próxima abertura',
+                        variable=profile_plugins).grid(row=13, column=0, columnspan=3, sticky='w', pady=4)
+        ttk.Button(panel, text='Salvar', command=save).grid(row=14, column=2, sticky='e')
         dialog.bind('<Escape>', lambda _: dialog.destroy())
 
     def delete(self):
@@ -440,7 +575,9 @@ class SessionCenter(ttk.Frame):
             if self.launch_profile(p):
                 self.sessions[ident]['group'] = ident
                 self.sessions[ident]['console_id'] = console_id
-                self.sessions[ident]['watch'] = ConsoleWatch(time.monotonic(), profile_config(p))
+                self.sessions[ident]['watch'] = ConsoleWatch(
+                    time.monotonic(), profile_config(p), recover_idle=p.get('monitor_recover_idle', True))
+                self.present_sessions()
             else:
                 self.finish(console_id)
             return
@@ -467,6 +604,11 @@ class SessionCenter(ttk.Frame):
                 env = None
                 if command:
                     argv, cwd, env = command
+                    env = env.copy()
+                    # O diagnóstico de plugins é optativo e passa a valer na próxima abertura.
+                    parent_profile = next((q for q in self.profiles if ident == q['id'] + ':kore'), {})
+                    if parent_profile.get('monitor_profile_plugins', False):
+                        env['RO_MONITOR_PROFILE_PLUGINS'] = '1'
                 if native:
                     proc = subprocess.Popen(argv, cwd=cwd, env=env, creationflags=subprocess.CREATE_NEW_CONSOLE)
                 else:
@@ -491,13 +633,20 @@ class SessionCenter(ttk.Frame):
             s.update(container=container, label=label, native_hwnd=None)
             threading.Thread(target=self.find_console, args=(ident, proc), daemon=True).start()
         elif p['kind'] == 'console':
-            page.columnconfigure(0, weight=1); page.rowconfigure(0, weight=1)
-            output = tk.Text(page, bg='#132329', fg='#E5F1F2', insertbackground='white',
+            output_parent = page
+            if piped:
+                output_parent = ttk.Frame(self.dock_body)
+                output_parent.grid(row=0, column=0, sticky='nsew')
+                self.dock_frames[ident] = output_parent
+                s['dock_frame'] = output_parent
+                ttk.Label(page, text='Console disponível no painel inferior.', padding=20).pack(anchor='nw')
+            output_parent.columnconfigure(0, weight=1); output_parent.rowconfigure(0, weight=1)
+            output = tk.Text(output_parent, bg='#132329', fg='#E5F1F2', insertbackground='white',
                              font=('Consolas', 11), wrap='word', state='disabled')
             output.grid(row=0, column=0, sticky='nsew')
-            scroll = ttk.Scrollbar(page, command=output.yview)
+            scroll = ttk.Scrollbar(output_parent, command=output.yview)
             scroll.grid(row=0, column=1, sticky='ns'); output.configure(yscrollcommand=scroll.set)
-            entry = ttk.Entry(page, font=('Consolas', 11))
+            entry = ttk.Entry(output_parent, font=('Consolas', 11))
             entry.grid(row=1, column=0, sticky='ew', pady=(5, 0))
             s.update(output=output, entry=entry, history=[], cursor=0)
             def send(_=None):
@@ -508,7 +657,9 @@ class SessionCenter(ttk.Frame):
                     current.stdin.write((line + '\r\n').encode('utf-8' if piped else self.encoding(), errors='replace')); current.stdin.flush()
                 except (OSError, ValueError): return
                 entry.delete(0, 'end')
-                if line: s['history'].append(line)
+                if line:
+                    s['history'].append(line)
+                    del s['history'][:-100]
                 s['cursor'] = len(s['history'])
             def history(direction):
                 s['cursor'] = max(0, min(len(s['history']), s['cursor'] + direction))
@@ -518,7 +669,7 @@ class SessionCenter(ttk.Frame):
             entry.bind('<Return>', send)
             entry.bind('<Up>', lambda _: history(-1)); entry.bind('<Down>', lambda _: history(1))
             threading.Thread(target=self.read_console, args=(ident, proc, 'utf-8' if piped else None, bool(command and piped)), daemon=True).start()
-            entry.focus_set()
+            if not piped: entry.focus_set()
         else:
             import re
             def dimension(flag):
@@ -540,6 +691,7 @@ class SessionCenter(ttk.Frame):
             label.place(relx=.5, rely=.5, anchor='center')
             s.update(container=container, label=label)
         self.refresh()
+        self.present_sessions()
         self.hint.configure(text=f"Sessão iniciada · PID {proc.pid}")
         return True
 
@@ -594,18 +746,33 @@ class SessionCenter(ttk.Frame):
 
     def tick(self):
         if self.closed: return
+        presentation_changed = False
+        for ident, pid, data, dropped in self.events.drain():
+            s = self.sessions.get(ident)
+            if not s or s['proc'].pid != pid: continue
+            out = s['output']; out.configure(state='normal')
+            if dropped: out.insert('end', f'\n[Saída limitada · {dropped} caracteres descartados]\n')
+            out.insert('end', data)
+            s['output_chars'] = s.get('output_chars', 0) + len(data) + (80 if dropped else 0)
+            if s['output_chars'] > 100000:
+                out.delete('1.0', 'end-80000c')
+                s['output_chars'] = 80000
+            out.see('end'); out.configure(state='disabled')
+        self.consume_metrics()
+        self.schedule_metrics()
         try:
             while True:
-                ident, pid, data = self.events.get_nowait()
-                s = self.sessions.get(ident)
-                if not s or s['proc'].pid != pid: continue
-                out = s['output']; out.configure(state='normal'); out.insert('end', data)
-                s['output_chars'] = s.get('output_chars', 0) + len(data)
-                if s['output_chars'] > 250000:
-                    out.delete('1.0', 'end-200000c')
-                    s['output_chars'] = 200000
-                out.see('end'); out.configure(state='disabled')
+                pid, hwnd, event = self.window_events.events.get_nowait()
+                for s in self.sessions.values():
+                    if s['kind'] == 'client' and (s['proc'].pid == pid or
+                            (s.get('saved') and s['saved'][0] == hwnd)):
+                        s['next_find'] = 0
         except queue.Empty: pass
+        for s in self.sessions.values():
+            watch = s.get('watch')
+            if watch:
+                watch.client_exited = s['proc'].poll() is not None and not s.get('recovering')
+                watch.window_ready = bool(not watch.client_exited and (s.get('user_detached') or s.get('saved')))
         try:
             while True:
                 ident, pid, hwnd = self.console_handles.get_nowait()
@@ -644,6 +811,7 @@ class SessionCenter(ttk.Frame):
                     if not s['saved']:
                         try:
                             s['saved'] = self.host.attach(hwnd, container.winfo_id())
+                            presentation_changed = True
                             s.pop('presented', None)
                             s['label'].place_forget()
                         except OSError:
@@ -657,10 +825,14 @@ class SessionCenter(ttk.Frame):
             if s['kind'] != 'client' or s['detached']: continue
             container = s['container']
             if s['saved'] is None:
-                hwnd = self.host.find(proc.pid)
+                hwnd = None
+                if time.monotonic() >= s.get('next_find', 0):
+                    hwnd = self.host.find(proc.pid)
+                    s['next_find'] = time.monotonic() + 1
                 if hwnd:
                     try:
                         s['saved'] = self.host.attach(hwnd, container.winfo_id())
+                        presentation_changed = True
                         s.pop('presented', None)
                         if not s.get('ratio_known'):
                             width, height = s['saved'][5:7]
@@ -671,18 +843,172 @@ class SessionCenter(ttk.Frame):
                         if str(s['page']) == self.tabs.select():
                             self.after_idle(self.focus_selected)
                     except OSError as exc:
-                        s['detached'] = True
-                        s['label'].configure(text=f'Janela externa mantida. {exc}')
+                        s['next_find'] = time.monotonic() + 5
+                        s['label'].configure(text=f'Incorporação pendente. Nova tentativa em 5 s. {exc}')
             if s['saved']:
                 hwnd = s['saved'][0]
-                if self.host.user.IsWindow(hwnd):
-                    container.set_host(self.host, hwnd)
-                else:
+                if not self.host.user.IsWindow(hwnd):
                     container.clear_host()
                     s['saved'] = None; s.pop('size', None)
-        self.present_sessions()
+                    presentation_changed = True
+        if presentation_changed: self.present_sessions()
         self.tick_after = self.after(200, self.tick)
 
+
+    def schedule_metrics(self):
+        now = time.monotonic()
+        if self.metrics_busy or now < self.metrics_next: return
+        targets = [(ident, s['proc'].pid) for ident, s in self.sessions.items()
+                   if s['proc'].poll() is None]
+        if not targets: return
+        self.metrics_busy = True
+        self.metrics_next = now + 5
+        gpu = self.gpu_metrics and now >= getattr(self, 'gpu_next', 0)
+        if gpu: self.gpu_next = now + 30
+        def collect():
+            try:
+                samples = {(ident, pid): process_sample(pid) for ident, pid in targets}
+                engines = gpu_3d_samples() if gpu else None
+                self.metrics_events.put((time.monotonic(), samples, engines, gpu))
+            except Exception:
+                self.metrics_events.put((time.monotonic(), {}, None, gpu))
+        threading.Thread(target=collect, daemon=True).start()
+
+    def consume_metrics(self):
+        try:
+            while True:
+                stamp, samples, engines, gpu = self.metrics_events.get_nowait()
+                self.metrics_busy = False
+                for (ident, pid), sample in samples.items():
+                    session = self.sessions.get(ident)
+                    if not session or session['proc'].pid != pid: continue
+                    key = (ident, pid)
+                    previous = self.metrics_previous.get(key)
+                    cpu = None
+                    if sample and previous and previous[1]['created'] == sample['created']:
+                        elapsed = stamp - previous[0]
+                        if elapsed > 0:
+                            cpu = max(0, 100 * (sample['cpu_seconds'] - previous[1]['cpu_seconds'])
+                                      / elapsed / (os.cpu_count() or 1))
+                    if sample: self.metrics_previous[key] = (stamp, sample)
+                    old = self.metrics.get(ident, {})
+                    gpu_value = (engines.get(pid, 0) if engines is not None else None) if gpu else (
+                        old.get('gpu_3d') if old.get('pid') == pid and self.gpu_metrics
+                        and old.get('economy') == bool(session.get('economy')) else None)
+                    value = dict(pid=pid, cpu_percent=cpu,
+                                 private_bytes=sample['private_bytes'] if sample else None,
+                                 working_bytes=sample['working_bytes'] if sample else None,
+                                 gpu_3d=gpu_value, economy=bool(session.get('economy')))
+                    self.metrics[ident] = value
+                    self.metrics_history.append((stamp, ident, value.copy()))
+                while self.metrics_history and stamp - self.metrics_history[0][0] > 600:
+                    self.metrics_history.popleft()
+                live = {(ident, s['proc'].pid) for ident, s in self.sessions.items()}
+                self.metrics_previous = {k: v for k, v in self.metrics_previous.items() if k in live}
+                self.metrics = {k: v for k, v in self.metrics.items() if k in self.sessions
+                                and self.sessions[k]['proc'].pid == v['pid']}
+        except queue.Empty: pass
+        ident, session = self.current()
+        ids = [ident] if session else []
+        if session and session.get('console_id'): ids.append(session['console_id'])
+        values = [self.metrics[i] for i in ids if i in self.metrics]
+        cpu = sum(v['cpu_percent'] for v in values if v['cpu_percent'] is not None)
+        ram = sum(v['private_bytes'] for v in values if v['private_bytes'] is not None)
+        has_cpu = bool(values) and len(values) == len(ids) and all(v['cpu_percent'] is not None for v in values)
+        has_ram = bool(values) and len(values) == len(ids) and all(v['private_bytes'] is not None for v in values)
+        label = (f'CPU {cpu:.1f}%' if has_cpu else 'CPU —') + (
+            f'  ·  RAM {ram / 1048576:.0f} MiB' if has_ram else '  ·  RAM —')
+        if self.resource_label.cget('text') != label: self.resource_label.configure(text=label)
+
+    def diagnostic_data(self, ident=None):
+        if ident is None: ident, session = self.current()
+        else: session = self.sessions.get(ident)
+        if not session: return None
+        if session.get('group') and session['kind'] == 'console':
+            ident = session['group']; session = self.sessions.get(ident, session)
+        console_id = session.get('console_id')
+        watch = session.get('watch')
+        report = watch.report if watch and watch.report else {}
+        return dict(name=session.get('name'), client=self.metrics.get(ident),
+                    console=self.metrics.get(console_id), state=report.get('state', 'unknown'),
+                    phase=report.get('phase'), detail=watch.detail if watch else None,
+                    plugins=report.get('plugins', []), plugin_load_bytes=report.get('plugin_memory'),
+                    plugin_profile_unavailable=bool(report.get('plugin_profile_unavailable')),
+                    timeline=list(session.get('timeline', [])),
+                    history=[dict(time=time.time() - (time.monotonic() - t), component=i, **v)
+                             for t, i, v in self.metrics_history
+                             if i in (ident, console_id)])
+
+    def show_diagnostics(self):
+        ident, session = self.current()
+        if session and session['kind'] == 'console' and session.get('group'): ident = session['group']
+        data = self.diagnostic_data(ident)
+        if not data:
+            self.hint.configure(text='Selecione uma sessão para abrir o diagnóstico.'); return
+        dialog = tk.Toplevel(self); dialog.title('Diagnóstico da sessão')
+        dialog.geometry('680x560'); dialog.transient(self.winfo_toplevel())
+        panel = ttk.Frame(dialog, padding=16); panel.pack(fill='both', expand=True)
+        ttk.Label(panel, text=data['name'], style='Section.TLabel').pack(anchor='w')
+        ttk.Label(panel, text='CPU relativa ao computador · RAM privada · amostra a cada 5 s',
+                  style='Muted.TLabel').pack(anchor='w', pady=5)
+        graph = tk.Canvas(panel, height=85, bg='#142E34', highlightthickness=0)
+        graph.pack(fill='x', pady=6)
+        series = [(component, color, [v['cpu_percent'] for _, i, v in self.metrics_history
+                   if i == component and v['cpu_percent'] is not None][-60:])
+                  for component, color in [(ident, '#70D5B9'), (session.get('console_id'), '#CDA86B')]
+                  if component]
+        peak = max([1] + [v for _, _, points in series for v in points])
+        if any(len(points) > 1 for _, _, points in series):
+            def draw(event):
+                graph.delete('all')
+                for _, color, points in series:
+                    if len(points) < 2: continue
+                    coords = []
+                    for j, value in enumerate(points):
+                        coords.extend((8 + j * (event.width - 16) / (len(points) - 1),
+                                       76 - value / peak * 60))
+                    graph.create_line(*coords, fill=color, width=2)
+                graph.create_text(8, 8, anchor='nw', fill='white',
+                                  text=f'CPU · escala {peak:.1f}% · client verde / console dourado')
+            graph.bind('<Configure>', draw)
+        else: graph.create_text(12, 40, text='Aguardando amostras de CPU', anchor='w', fill='white')
+        body = tk.Text(panel, bg='#132329', fg='#E5F1F2', font=('Consolas', 10),
+                       wrap='word', height=12, relief='flat', padx=10, pady=10)
+        body.pack(fill='both', expand=True)
+        lines = [f"Estado: {data['state']} · {data['detail']}"]
+        for label, key in [('Client', 'client'), ('GordoKore', 'console')]:
+            v = data[key] or {}
+            ram = v.get('private_bytes'); cpu = v.get('cpu_percent'); gpu = v.get('gpu_3d')
+            lines.append(f"{label}: CPU {cpu:.1f}%" if cpu is not None else f"{label}: CPU —")
+            lines.append(f"  RAM privada {ram / 1048576:.1f} MiB" if ram is not None else '  RAM indisponível')
+            if gpu is not None: lines.append(f'  GPU 3D {gpu:.0f}%')
+        lines.append('\nPlugins carregados: ' + (', '.join(data['plugins']) or 'indisponível'))
+        if data['plugin_load_bytes'] is not None:
+            lines.append('\nVariação de RAM privada durante a carga dos plugins (estimativa):')
+            lines.extend(f'  {name}: {value / 1048576:+.2f} MiB'
+                         for name, value in sorted(data['plugin_load_bytes'].items(), key=lambda x: -x[1]))
+        elif data['plugin_profile_unavailable']:
+            lines.append('Medição de plugins indisponível neste Perl.')
+        else:
+            lines.append('Para medir a carga dos plugins, habilite a opção no perfil e reabra a sessão.')
+        lines.append('\nLinha do tempo:')
+        lines.extend(data['timeline'] or ['Sem eventos registrados nesta sessão.'])
+        body.insert('end', '\n'.join(lines)); body.configure(state='disabled')
+        controls = ttk.Frame(panel); controls.pack(fill='x', pady=(10, 0))
+        gpu = tk.BooleanVar(value=self.gpu_metrics)
+        def toggle_gpu():
+            self.gpu_metrics = gpu.get(); self.metrics_next = 0; self.gpu_next = 0
+        ttk.Checkbutton(controls, text='Medir GPU 3D a cada 30 s', variable=gpu,
+                        command=toggle_gpu).pack(side='left')
+        def export():
+            current = self.diagnostic_data(ident)
+            if not current: return
+            path = filedialog.asksaveasfilename(parent=dialog, defaultextension='.json',
+                                               filetypes=[('JSON', '*.json')])
+            if path:
+                try: Path(path).write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding='utf-8')
+                except OSError as exc: messagebox.showerror('Exportar diagnóstico', str(exc), parent=dialog)
+        ttk.Button(controls, text='Exportar JSON', command=export).pack(side='right')
 
     def run_monitors(self):
         now = time.monotonic()
@@ -733,6 +1059,7 @@ class SessionCenter(ttk.Frame):
                 client['proc'] = subprocess.Popen(spec['argv'], cwd=spec['cwd'])
                 client.pop('ended', None); client.pop('recovering', None)
                 client['detached'] = False
+                client['user_detached'] = False
                 client['label'].configure(text='Aguardando a janela do client…')
                 client['label'].place(relx=.5, rely=.5, anchor='center')
                 if job['action'] == 'client': watch.client_started(now)
@@ -783,13 +1110,42 @@ class SessionCenter(ttk.Frame):
                 if watch:
                     fresh = watch.last_report is not None and now - watch.last_report <= watch.config.stale
                     state = watch.report['state'] if fresh and watch.report['phase'] == 'ready' else 'unknown'
+                signature = (state, watch.paused, watch.locked, bool(watch.incident), watch.window_ready)
+                if s.get('last_signature') != signature:
+                    s['last_signature'] = signature
+                    label = {'online': 'Online', 'offline': 'Offline', 'unknown': 'Desconhecido'}[state]
+                    if watch.paused: label += ' · pausado'
+                    if watch.locked: label += ' · bloqueado'
+                    if watch.incident: label += ' · em recuperação'
+                    if watch.window_ready is False: label += ' · janela pendente'
+                    self.log_monitor(s, label)
                     rows.append(dict(id=ident, name=s.get('name', ident), detail=watch.detail,
                                      paused=watch.paused, locked=watch.locked, attempts=len(watch.actions),
                                      state=state))
             self.monitor_update(rows)
             self.last_monitor_refresh = now
+        if now >= getattr(self, 'sidebar_next', 0):
+            self.sidebar_next = now + 1
+            for index, profile in enumerate(self.visible_profiles):
+                session = self.sessions.get(profile['id'])
+                watch = session.get('watch') if session else None
+                state = watch.report['state'] if watch and watch.report else 'unknown'
+                color = ('#E58C86' if watch and watch.locked or state == 'offline' else
+                         '#70D5B9' if state == 'online' else '#D7B778' if session else '#E3EEF0')
+                self.listbox.itemconfigure(index, foreground=color)
+            _, current = self.current()
+            if current and current['kind'] == 'console' and current.get('group'):
+                current = self.sessions.get(current['group'], current)
+            watch = current.get('watch') if current else None
+            state = watch.report['state'] if watch and watch.report else None
+            label = ('Pausado' if watch and watch.paused else 'Bloqueado' if watch and watch.locked else
+                     'Recuperando' if watch and watch.incident else
+                     {'online': '● Online', 'offline': '● Offline', 'unknown': '◐ Aguardando'}.get(state, ''))
+            if self.state_label.cget('text') != label: self.state_label.configure(text=label)
 
     def log_monitor(self, session, detail):
+        timeline = session.setdefault('timeline', deque(maxlen=100))
+        timeline.append(time.strftime('%Y-%m-%d %H:%M:%S') + '  ' + detail)
         self.events_to_app.put(('log', session.get('name', 'Sessão') + ': ' + detail))
 
     def toggle_watch(self, ident):
@@ -801,12 +1157,25 @@ class SessionCenter(ttk.Frame):
         watch.pause(time.monotonic())
         self.last_monitor_refresh = 0
 
+    def toggle_current_watch(self):
+        ident, session = self.current()
+        if session and session.get('group'): ident = session['group']
+        self.toggle_watch(ident)
+
     def present_sessions(self):
         selected = self.tabs.select()
+        current_id, current = self.current()
+        dock_id = (current_id if current and current.get('dock_frame') else
+                   current.get('console_id') if current else None)
+        if dock_id in self.dock_frames and not self.focus_mode:
+            self.dock.grid()
+            self.dock_frames[dock_id].tkraise()
+            self.dock_title.configure(text='Console GordoKore · ' + self.sessions[dock_id]['name'])
+        else:
+            self.dock.grid_remove()
         for s in self.sessions.values():
             if not s.get('saved') or s.get('detached'): continue
             hwnd = s['saved'][0]
-            if not self.host.user.IsWindow(hwnd): continue
             selected_page = str(s['page']) == selected
             show = selected_page and not s.get('economy', False)
             if s['kind'] == 'client':
@@ -815,7 +1184,7 @@ class SessionCenter(ttk.Frame):
                     s['label'].place(relx=.5, rely=.5, anchor='center')
                 elif not s.get('economy'):
                     s['label'].place_forget()
-            if s.get('presented') != show:
+            if s.get('presented') != show and self.host.user.IsWindow(hwnd):
                 if self.host.visible(hwnd, show):
                     s['presented'] = show
 
@@ -844,6 +1213,7 @@ class SessionCenter(ttk.Frame):
             self.hint.configure(text='Incorpore a janela antes de ativar o modo econômico.')
             return
         s['economy'] = not s.get('economy', False)
+        self.gpu_next = 0; self.metrics_next = 0
         self.present_sessions()
         self.hint.configure(text='Modo econômico ativado para esta sessão.' if s['economy']
                             else 'Modo econômico desativado para esta sessão.')
@@ -856,11 +1226,12 @@ class SessionCenter(ttk.Frame):
             self.host.visible(s['saved'][0], True)
             self.host.detach(s['saved']); s['saved'] = None
             s['detached'] = True
+            s['user_detached'] = True
             s['economy'] = False
             s['label'].configure(text='Janela solta na área de trabalho.')
             s['label'].place(relx=.5, rely=.5, anchor='center')
         elif s['detached'] and s['proc'].poll() is None:
-            s['detached'] = False; s.pop('size', None)
+            s['detached'] = False; s['user_detached'] = False; s.pop('size', None)
             s['label'].configure(text='Tentando incorporar a janela…')
         else: self.hint.configure(text='Nenhuma janela incorporada nesta sessão.')
 
@@ -884,6 +1255,8 @@ class SessionCenter(ttk.Frame):
             except OSError as exc:
                 messagebox.showerror('Encerrar sessão', str(exc), parent=self); return False
         if proc.stdin: proc.stdin.close()
+        frame = self.dock_frames.pop(ident, None)
+        if frame: frame.destroy()
         self.tabs.forget(s['page']); s['page'].destroy()
         del self.sessions[ident]; self.refresh()
         return True

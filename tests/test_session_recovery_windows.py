@@ -61,6 +61,13 @@ class SessionRecoveryTests(unittest.TestCase):
                 k = center.sessions[console['id']]
                 k['group'] = client['id']
                 c['console_id'] = console['id']
+                center.present_sessions()
+                root.update()
+                self.assertTrue(center.dock.winfo_ismapped())
+                center.toggle_dock()
+                root.update()
+                self.assertFalse(center.dock_body.winfo_ismapped())
+                center.toggle_dock()
                 c['watch'] = ConsoleWatch(time.monotonic(), WatchConfig(
                     startup=.4, offline=.2, stale=2, idle=20, after_client=.8,
                     cooldown=0, max_actions=3, action_window=100))
