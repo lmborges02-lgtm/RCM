@@ -13,6 +13,7 @@ from pathlib import Path
 import queue
 import subprocess
 import threading
+import traceback
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from session_layout import SessionSelector, ClientViewport
@@ -746,6 +747,25 @@ class SessionCenter(ttk.Frame):
 
     def tick(self):
         if self.closed: return
+        try:
+            self.update_sessions()
+        except Exception:
+            # Pythonw não mostra exceções de callbacks. Preserve o diagnóstico e mantenha o timer.
+            now = time.monotonic()
+            if now >= getattr(self, 'next_tick_error', 0):
+                self.next_tick_error = now + 30
+                detail = 'Falha interna na central de sessões:\n' + traceback.format_exc()
+                if self.monitor_update:
+                    self.monitor_update(None, ('log', detail))
+                else:
+                    try:
+                        with (self.path.parent / 'session-errors.log').open('a', encoding='utf-8') as f:
+                            f.write(detail + '\n')
+                    except OSError: pass
+        finally:
+            if not self.closed: self.tick_after = self.after(200, self.tick)
+
+    def update_sessions(self):
         presentation_changed = False
         for ident, pid, data, dropped in self.events.drain():
             s = self.sessions.get(ident)
@@ -852,7 +872,6 @@ class SessionCenter(ttk.Frame):
                     s['saved'] = None; s.pop('size', None)
                     presentation_changed = True
         if presentation_changed: self.present_sessions()
-        self.tick_after = self.after(200, self.tick)
 
 
     def schedule_metrics(self):
@@ -1110,15 +1129,15 @@ class SessionCenter(ttk.Frame):
                 if watch:
                     fresh = watch.last_report is not None and now - watch.last_report <= watch.config.stale
                     state = watch.report['state'] if fresh and watch.report['phase'] == 'ready' else 'unknown'
-                signature = (state, watch.paused, watch.locked, bool(watch.incident), watch.window_ready)
-                if s.get('last_signature') != signature:
-                    s['last_signature'] = signature
-                    label = {'online': 'Online', 'offline': 'Offline', 'unknown': 'Desconhecido'}[state]
-                    if watch.paused: label += ' · pausado'
-                    if watch.locked: label += ' · bloqueado'
-                    if watch.incident: label += ' · em recuperação'
-                    if watch.window_ready is False: label += ' · janela pendente'
-                    self.log_monitor(s, label)
+                    signature = (state, watch.paused, watch.locked, bool(watch.incident), watch.window_ready)
+                    if s.get('last_signature') != signature:
+                        s['last_signature'] = signature
+                        label = {'online': 'Online', 'offline': 'Offline', 'unknown': 'Desconhecido'}[state]
+                        if watch.paused: label += ' · pausado'
+                        if watch.locked: label += ' · bloqueado'
+                        if watch.incident: label += ' · em recuperação'
+                        if watch.window_ready is False: label += ' · janela pendente'
+                        self.log_monitor(s, label)
                     rows.append(dict(id=ident, name=s.get('name', ident), detail=watch.detail,
                                      paused=watch.paused, locked=watch.locked, attempts=len(watch.actions),
                                      state=state))

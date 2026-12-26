@@ -167,7 +167,12 @@ class KafraTab(ttk.Frame):
         saved = read_json(self.preferences).get('logs')
         if isinstance(saved, str) and saved:
             self.set_logs(Path(saved))
-        self.after(50, self.poll)
+        self.poll_after = self.after(50, self.poll)
+        self.bind('<Destroy>', self.cancel_poll, add='+')
+
+    def cancel_poll(self, event):
+        if event.widget is self:
+            self.after_cancel(self.poll_after)
 
     def set_logs(self, path):
         self.logs = path
@@ -199,7 +204,7 @@ class KafraTab(ttk.Frame):
         try:
             self.refresh()
         finally:
-            self.after(3000, self.poll)
+            self.poll_after = self.after(3000, self.poll)
 
     def refresh(self):
         now = int(time.time())

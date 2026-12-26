@@ -2,6 +2,9 @@
 
 ## Não lançado
 
+- Corrige a interrupção da atualização da central ao percorrer consoles sem monitor próprio.
+- Registra exceções do ciclo de interface e mantém a atualização agendada.
+
 - Tema escuro, busca de perfis, console recolhível e tela cheia.
 - Diagnóstico de CPU, memória, GPU opcional e estimativa de carga de plugins.
 - Recuperação com confirmação de janela, espera progressiva e linha do tempo.

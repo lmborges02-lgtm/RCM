@@ -369,7 +369,7 @@ class App:
             for widget in client_only:
                 widget.grid() if show else widget.grid_remove()
         self.tabs.bind('<<NotebookTabChanged>>', update_section)
-        self.refresh(); root.after(150, self.drain)
+        self.refresh(); self.drain_after = root.after(150, self.drain)
         root.protocol('WM_DELETE_WINDOW', self.close)
 
     def set_focus_mode(self, enabled):
@@ -664,7 +664,7 @@ class App:
                 for button in self.edit_buttons: button.config(state='normal')
                 self.summary.config(text='Pausado. Nenhum client será encerrado.')
                 self.phase.configure(text='MONITOR PAUSADO', bg='#29454C', fg='#E4EFF1')
-        self.root.after(150, self.drain)
+        self.drain_after = self.root.after(150, self.drain)
 
     def start(self):
         if self.worker and self.worker.is_alive(): return
@@ -690,7 +690,9 @@ class App:
 
     def close(self):
         if not self.session_center.shutdown(): return
-        self.stop.set(); self.discord.close(); self.log_file.close(); self.root.destroy()
+        self.stop.set(); self.discord.close(); self.log_file.close()
+        self.root.after_cancel(self.drain_after)
+        self.root.destroy()
 
     def run(self):
         states = {}; targets = {}

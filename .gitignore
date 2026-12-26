@@ -17,6 +17,7 @@ rcm-status-*.json
 rcm-status-*.json.*.tmp
 *.log
 monitor.log.*
+session-errors.log*
 *.dmp
 *.lnk
 __pycache__/
