@@ -43,13 +43,15 @@ Com Perl de 32 bits e o módulo Win32::API disponível, o console usa um adaptad
 
 ### Reduzir a renderização em segundo plano
 
-Em cada perfil, a opção **Minimizar client em segundo plano para reduzir renderização** vem habilitada por padrão. Ao trocar de aba ou minimizar o RO Monitor, a central solta a janela incorporada e a minimiza pelo Windows. Ao retornar à sessão, tenta restaurá-la e incorporá-la novamente.
+Os clients permanecem incorporados ao mesmo contêiner durante a troca de sessões. A central alterna a visibilidade das janelas sem minimizá-las ou alterar seu tamanho. A opção **Economia** oculta o client selecionado até ser desativada.
 
 A janela incorporada se ajusta à área disponível, preservando a proporção. Arraste as alças ↖ e ↘ nos cantos para mudar o tamanho. **Ajustar à área** restaura o maior tamanho disponível. O tamanho escolhido fica salvo no perfil. A resolução interna depende de como o client reage ao redimensionamento da janela.
 
-O botão **Alternar modo econômico** também permite minimizar o client selecionado enquanto a própria aba permanece aberta. Clique novamente para tentar restaurar a janela.
+O efeito sobre GPU e CPU depende do client e do modo gráfico. Alguns jogos continuam renderizando mesmo com a janela oculta. A central não altera o FPS interno nem os arquivos do jogo. Para reduzir o consumo também na aba ativa, use as opções gráficas e o limite de FPS disponíveis no próprio client. A detecção visual do monitor pode ficar suspensa enquanto a janela estiver oculta ou minimizada.
 
-O efeito sobre GPU e CPU depende do client e do modo gráfico. Alguns jogos continuam renderizando mesmo minimizados. A central não altera o FPS interno nem os arquivos do jogo. Para reduzir o consumo também na aba ativa, use as opções gráficas e o limite de FPS disponíveis no próprio client. A detecção visual do monitor pode ficar suspensa enquanto a janela estiver minimizada.
+A incorporação usa `SetParent` uma vez por janela. A seleção alterna a visibilidade com `SetWindowPos`, preservando o contêiner e a geometria. Clientes em tela cheia exclusiva ou com níveis de DPI incompatíveis podem recusar a incorporação. Consulte a [documentação do Windows](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setparent).
+
+Para validar a troca com duas janelas de teste no Windows, execute `$env:RO_MONITOR_UI_TESTS='1'; python -m unittest discover -s tests -p test_embedded_windows.py` e remova a variável ao terminar.
 
 Os perfis ficam em `session-profiles.json`, na pasta do programa. Argumentos são armazenados em texto simples. Evite incluir senhas.
 

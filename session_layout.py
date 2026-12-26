@@ -20,6 +20,7 @@ class SessionSelector(ttk.Frame):
         self.pages = []
         self.names = []
         self.current_page = None
+        self.on_select = None
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
         header = ttk.Frame(self)
@@ -42,10 +43,13 @@ class SessionSelector(ttk.Frame):
             return str(self.current_page) if self.current_page is not None else ''
         page = next((p for p in self.pages if str(p) == str(page)), None)
         if page is None: return ''
-        if self.current_page is not None: self.current_page.grid_remove()
+        if self.current_page == page: return str(page)
         self.current_page = page
+        # As páginas permanecem montadas com a mesma geometria.
         page.grid(row=1, column=0, sticky='nsew')
+        page.tkraise()
         self.combo.current(self.pages.index(page))
+        if self.on_select: self.on_select()
         return str(page)
 
     def choose(self, _=None):
@@ -101,9 +105,9 @@ class ClientViewport(tk.Frame):
         if not self.hwnd or not self.host or not self.host.user.IsWindow(self.hwnd): return
         w, h, x, y, _ = fitted_size(self.winfo_width(), self.winfo_height(), self.ratio, self.fraction)
         geometry = (w, h, x, y)
-        if geometry != self.last:
-            self.host.resize(self.hwnd, w, h, x, y)
-            self.last = geometry
+        if geometry == self.last: return
+        self.host.resize(self.hwnd, w, h, x, y)
+        self.last = geometry
         for grip, gx, gy in [(self.grips[0], x - 19, y - 19),
                              (self.grips[1], x + w + 1, y + h + 1)]:
             grip.place(x=max(0, gx), y=max(0, gy), width=18, height=18)

@@ -125,7 +125,6 @@ class WindowHost:
         self.get_style.argtypes = [W.HWND, C.c_int]; self.get_style.restype = C.c_ssize_t
         self.set_style.argtypes = [W.HWND, C.c_int, C.c_ssize_t]; self.set_style.restype = C.c_ssize_t
         u.SetWindowPos.argtypes = [W.HWND, W.HWND, C.c_int, C.c_int, C.c_int, C.c_int, W.UINT]
-        u.ShowWindow.argtypes = [W.HWND, C.c_int]
 
     def find(self, pid):
         found = []
@@ -159,11 +158,18 @@ class WindowHost:
             err = C.get_last_error()
             self.set_style(hwnd, -16, style)
             raise OSError(err, 'O Windows recusou incorporar a janela.')
+        u.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037)
         return (hwnd, old_parent, style, rect.left, rect.top, rect.right-rect.left, rect.bottom-rect.top)
+
+    def visible(self, hwnd, show):
+        # Alterar a visibilidade preserva o HWND, o pai e a geometria.
+        flags = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x4000
+        return bool(self.user.SetWindowPos(hwnd, None, 0, 0, 0, 0,
+                                           flags | (0x0040 if show else 0x0080)))
 
     def resize(self, hwnd, width, height, x=0, y=0):
         if self.user.IsWindow(hwnd):
-            self.user.SetWindowPos(hwnd, None, x, y, max(1, width), max(1, height), 0x0014 | 0x0020)
+            self.user.SetWindowPos(hwnd, None, x, y, max(1, width), max(1, height), 0x0014 | 0x4000)
 
     def detach(self, saved):
         hwnd, parent, style, x, y, width, height = saved
@@ -217,6 +223,7 @@ class SessionCenter(ttk.Frame):
         ttk.Button(bar, text='Soltar janela', command=self.detach_selected).pack(side='left', padx=6)
         ttk.Button(bar, text='Encerrar sessão', command=self.stop_selected).pack(side='left', padx=6)
         self.tabs = SessionSelector(right)
+        self.tabs.on_select = self.present_sessions
         self.tabs.grid(row=1, column=0, sticky='nsew')
         self.hint = ttk.Label(right, text='Abra um perfil para iniciar uma sessão.', wraplength=550)
         self.hint.grid(row=2, column=0, sticky='w', pady=(8, 0))
@@ -277,8 +284,7 @@ class SessionCenter(ttk.Frame):
         ttk.Button(panel, text='Procurar', command=browse_exe).grid(row=2, column=2, padx=(8, 0))
         ttk.Button(panel, text='Procurar', command=browse_cwd).grid(row=4, column=2, padx=(8, 0))
         ttk.Label(panel, text='Para OpenKore, informe o executável ou perl.exe e o script nos argumentos.\nArgumentos são salvos em texto simples.', wraplength=490).grid(row=5, column=0, columnspan=3, sticky='w', pady=10)
-        minimize = tk.BooleanVar(value=p.get('minimize_background', True))
-        ttk.Checkbutton(panel, text='Minimizar client em segundo plano para reduzir renderização', variable=minimize).grid(row=6, column=0, columnspan=3, sticky='w', pady=6)
+        ttk.Label(panel, text='Clients inativos permanecem incorporados e ficam ocultos.', wraplength=440).grid(row=6, column=0, columnspan=3, sticky='w', pady=6)
         ttk.Label(panel, text='O tamanho da janela é ajustado pelas alças na sessão.', wraplength=440).grid(row=7, column=0, columnspan=3, sticky='w', pady=5)
         kore_shortcut = tk.StringVar(value=p.get('kore_shortcut', ''))
         kore_profile = tk.StringVar(value=p.get('kore_profile', ''))
@@ -313,7 +319,7 @@ class SessionCenter(ttk.Frame):
             q = {k: v.get().strip() for k, v in fields.items()}
             q['kind'] = 'client' if q['kind'] == 'Client' else 'console'
             q['id'] = p['id']
-            q['minimize_background'] = minimize.get()
+            q['minimize_background'] = p.get('minimize_background', True)
             q['window_fraction'] = p.get('window_fraction', 1.0)
             if q['kind'] == 'client' and kore_shortcut.get().strip():
                 if not kore_profile.get():
@@ -401,7 +407,7 @@ class SessionCenter(ttk.Frame):
             messagebox.showerror('Falha ao abrir', str(exc), parent=self); return
         page = ttk.Frame(self.tabs)
         self.tabs.add(page, text=p['name']); self.tabs.select(page)
-        s = dict(proc=proc, page=page, kind=p['kind'], native=native, saved=None, detached=False, background_hwnd=None, economy=False, minimize_background=p.get('minimize_background', True))
+        s = dict(proc=proc, page=page, kind=p['kind'], native=native, saved=None, detached=False, economy=False)
         self.sessions[ident] = s
         if native:
             container = tk.Frame(page, bg='#142E34', width=400, height=250)
@@ -538,7 +544,6 @@ class SessionCenter(ttk.Frame):
                         proc.stdin.close()
                     else:
                         s['saved'] = None
-                        s['background_hwnd'] = None
                         s['label'].configure(text='Client encerrado. Use Encerrar sessão para fechar a aba.')
                         s['label'].place(relx=.5, rely=.5, anchor='center')
                     self.refresh()
@@ -550,6 +555,7 @@ class SessionCenter(ttk.Frame):
                     if not s['saved']:
                         try:
                             s['saved'] = self.host.attach(hwnd, container.winfo_id())
+                            s.pop('presented', None)
                             s['label'].place_forget()
                         except OSError:
                             s['native_hwnd'] = None
@@ -561,35 +567,12 @@ class SessionCenter(ttk.Frame):
                 continue
             if s['kind'] != 'client' or s['detached']: continue
             container = s['container']
-            active = (self.winfo_viewable() and self.tabs.select() == str(s['page'])
-                      and self.winfo_toplevel().state() != 'iconic')
-            if s.get('economy') or (s['minimize_background'] and not active):
-                hwnd = s.get('background_hwnd')
-                if not hwnd or not self.host.user.IsWindow(hwnd):
-                    if s['saved']:
-                        hwnd = s['saved'][0]
-                        container.clear_host()
-                        self.host.detach(s['saved']); s['saved'] = None
-                    else:
-                        hwnd = self.host.find(proc.pid)
-                    if hwnd:
-                        self.host.user.ShowWindow(hwnd, 6)
-                        s['background_hwnd'] = hwnd
-                        s.pop('size', None)
-                        s['label'].configure(text='Client minimizado para economizar renderização.')
-                        s['label'].place(relx=.5, rely=.5, anchor='center')
-                continue
-            if s.get('background_hwnd'):
-                hwnd = s.pop('background_hwnd')
-                if self.host.user.IsWindow(hwnd):
-                    self.host.user.ShowWindow(hwnd, 9)
-                s.pop('size', None)
-            if not container.winfo_ismapped(): continue
             if s['saved'] is None:
                 hwnd = self.host.find(proc.pid)
                 if hwnd:
                     try:
                         s['saved'] = self.host.attach(hwnd, container.winfo_id())
+                        s.pop('presented', None)
                         if not s.get('ratio_known'):
                             width, height = s['saved'][5:7]
                             if width > 0 and height > 0: container.ratio = width / height
@@ -606,7 +589,26 @@ class SessionCenter(ttk.Frame):
                 else:
                     container.clear_host()
                     s['saved'] = None; s.pop('size', None)
+        self.present_sessions()
         self.after(200, self.tick)
+
+    def present_sessions(self):
+        selected = self.tabs.select()
+        for s in self.sessions.values():
+            if not s.get('saved') or s.get('detached'): continue
+            hwnd = s['saved'][0]
+            if not self.host.user.IsWindow(hwnd): continue
+            selected_page = str(s['page']) == selected
+            show = selected_page and not s.get('economy', False)
+            if s['kind'] == 'client':
+                if selected_page and s.get('economy'):
+                    s['label'].configure(text='Client oculto. Desative Economia para exibir.')
+                    s['label'].place(relx=.5, rely=.5, anchor='center')
+                elif not s.get('economy'):
+                    s['label'].place_forget()
+            if s.get('presented') != show:
+                if self.host.visible(hwnd, show):
+                    s['presented'] = show
 
     def current(self):
         tab = self.tabs.select()
@@ -624,6 +626,7 @@ class SessionCenter(ttk.Frame):
             self.hint.configure(text='Incorpore a janela antes de ativar o modo econômico.')
             return
         s['economy'] = not s.get('economy', False)
+        self.present_sessions()
         self.hint.configure(text='Modo econômico ativado para esta sessão.' if s['economy']
                             else 'Modo econômico desativado para esta sessão.')
 
@@ -632,6 +635,7 @@ class SessionCenter(ttk.Frame):
         if not s or s['kind'] != 'client': return
         if s['saved']:
             s['container'].clear_host()
+            self.host.visible(s['saved'][0], True)
             self.host.detach(s['saved']); s['saved'] = None
             s['detached'] = True
             s['economy'] = False
@@ -653,7 +657,8 @@ class SessionCenter(ttk.Frame):
 
     def finish(self, ident):
         s = self.sessions[ident]
-        if s['saved']: self.host.detach(s['saved']); s['saved'] = None
+        if s['saved']:
+            self.host.detach(s['saved']); s['saved'] = None
         proc = s['proc']
         if proc.poll() is None:
             try: proc.terminate()
