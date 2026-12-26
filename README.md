@@ -37,13 +37,15 @@ A aba **Central de sessões** reúne perfis locais de clients e consoles. Use **
 
 Em **Editar perfil**, selecione o atalho do GordoKore e carregue a lista de perfis. Escolha o perfil correspondente ao client e salve. Ao abrir a sessão, a central inicia o GordoKore com `--profile` e abre o client associado. O botão **Encerrar sessão** encerra os processos vinculados após confirmação.
 
-O atalho identifica a pasta da instalação. A central usa o Perl disponível no PATH e inicia `openkore.pl` diretamente com a interface Console. O plugin `profiles` precisa estar habilitado no GordoKore. Quando o Windows disponibiliza uma janela de console clássica, a central tenta incorporá-la. Com Windows Terminal ou outras configurações incompatíveis, o console permanece em uma janela externa.
+O atalho identifica a pasta da instalação. A central inicia `openkore.pl` com o Perl disponível no PATH. O plugin `profiles` precisa estar habilitado no GordoKore.
+
+Com Perl de 32 bits e o módulo Win32::API disponível, o console usa um adaptador por pipes dentro da interface. Essa opção dispensa uma janela de terminal por sessão. Nas demais instalações, a central usa o console nativo do Windows e tenta incorporá-lo quando possível. O consumo do próprio processo Perl depende dos plugins e da configuração do GordoKore.
 
 ### Reduzir a renderização em segundo plano
 
 Em cada perfil, a opção **Minimizar client em segundo plano para reduzir renderização** vem habilitada por padrão. Ao trocar de aba ou minimizar o RO Monitor, a central solta a janela incorporada e a minimiza pelo Windows. Ao retornar à sessão, tenta restaurá-la e incorporá-la novamente.
 
-Em **Editar perfil**, escolha também 50%, 75% ou 100% para o tamanho da janela incorporada. Novos perfis de client começam em 75%. A central redimensiona a janela real. A redução da resolução de renderização depende de o jogo adaptar seu buffer ao tamanho da janela.
+A janela incorporada se ajusta à área disponível, preservando a proporção. Arraste as alças ↖ e ↘ nos cantos para mudar o tamanho. **Ajustar à área** restaura o maior tamanho disponível. O tamanho escolhido fica salvo no perfil. A resolução interna depende de como o client reage ao redimensionamento da janela.
 
 O botão **Alternar modo econômico** também permite minimizar o client selecionado enquanto a própria aba permanece aberta. Clique novamente para tentar restaurar a janela.
 

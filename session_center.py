@@ -4,6 +4,7 @@ import base64
 import shutil
 import sys
 import time
+from functools import lru_cache
 import ctypes as C
 from ctypes import wintypes as W
 import json
@@ -14,6 +15,7 @@ import subprocess
 import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
+from session_layout import SessionSelector, ClientViewport
 import uuid
 
 
@@ -38,7 +40,7 @@ def save_profiles(path, profiles):
 
 def new_profile(kind='console'):
     return dict(id=str(uuid.uuid4()), name='Console CMD' if kind == 'console' else 'Novo client',
-                kind=kind, minimize_background=True, render_scale=75 if kind == 'client' else 100, exe=os.environ.get('COMSPEC', 'cmd.exe') if kind == 'console' else '',
+                kind=kind, minimize_background=True, window_fraction=1.0, exe=os.environ.get('COMSPEC', 'cmd.exe') if kind == 'console' else '',
                 args='/D /Q /K' if kind == 'console' else '', cwd='')
 
 
@@ -77,6 +79,31 @@ def kore_command(shortcut, profile):
     extras = [perl_dir, perl_dir.parent / 'site' / 'bin', perl_dir.parent.parent / 'c' / 'bin']
     env['PATH'] = os.pathsep.join([str(d) for d in extras if d.is_dir()] + [env.get('PATH', '')])
     return [perl, 'openkore.pl', '--profile=' + profile, '--interface=Console'], str(root), env
+
+
+@lru_cache(maxsize=8)
+def supports_pipe_console(perl):
+    """O adaptador usa Win32::API e handles de 32 bits."""
+    try:
+        result = subprocess.run([perl, '-MWin32::API', '-MConfig', '-e',
+                                 'exit($Config{ptrsize} == 4 ? 0 : 1)'],
+                                capture_output=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def prepare_kore_command(command, base):
+    argv, cwd, env = command
+    library = Path(base) / 'perl-lib'
+    module = library / 'Interface' / 'Console' / 'ROMonitor.pm'
+    if not module.is_file() or not supports_pipe_console(argv[0]):
+        return command
+    argv = list(argv)
+    argv[-1] = '--interface=Console::ROMonitor'
+    env = env.copy()
+    env['PERL5LIB'] = os.pathsep.join(filter(None, [str(library), env.get('PERL5LIB', '')]))
+    return argv, cwd, env
 
 
 class WindowHost:
@@ -170,9 +197,12 @@ class SessionCenter(ttk.Frame):
         sidebar = ttk.Frame(self, width=245)
         sidebar.grid(row=1, column=0, sticky='ns', padx=(0, 14))
         ttk.Label(sidebar, text='Perfis locais').pack(anchor='w', pady=(0, 6))
-        self.listbox = tk.Listbox(sidebar, width=28, height=12, exportselection=False,
+        list_area = ttk.Frame(sidebar); list_area.pack(fill='both', expand=True)
+        self.listbox = tk.Listbox(list_area, width=32, height=10, exportselection=False,
                                   font=('Segoe UI', 10), activestyle='none')
-        self.listbox.pack(fill='both', expand=True)
+        self.listbox.pack(side='left', fill='both', expand=True)
+        scroll = ttk.Scrollbar(list_area, orient='vertical', command=self.listbox.yview)
+        scroll.pack(side='right', fill='y'); self.listbox.configure(yscrollcommand=scroll.set)
         self.listbox.bind('<Double-1>', lambda _: self.launch())
         for label, action in [('Abrir sessão', self.launch), ('Novo perfil', self.edit),
                               ('Editar perfil', lambda: self.edit(True)), ('Excluir perfil', self.delete),
@@ -182,10 +212,11 @@ class SessionCenter(ttk.Frame):
         right.grid(row=1, column=1, sticky='nsew')
         right.columnconfigure(0, weight=1); right.rowconfigure(1, weight=1)
         bar = ttk.Frame(right); bar.grid(row=0, column=0, sticky='ew', pady=(0, 8))
-        ttk.Button(bar, text='Alternar modo econômico', command=self.economy_selected).pack(side='left')
+        ttk.Button(bar, text='Economia', command=self.economy_selected).pack(side='left')
+        ttk.Button(bar, text='Ajustar à área', command=self.fit_selected).pack(side='left', padx=6)
         ttk.Button(bar, text='Soltar janela', command=self.detach_selected).pack(side='left', padx=6)
         ttk.Button(bar, text='Encerrar sessão', command=self.stop_selected).pack(side='left', padx=6)
-        self.tabs = ttk.Notebook(right)
+        self.tabs = SessionSelector(right)
         self.tabs.grid(row=1, column=0, sticky='nsew')
         self.hint = ttk.Label(right, text='Abra um perfil para iniciar uma sessão.', wraplength=550)
         self.hint.grid(row=2, column=0, sticky='w', pady=(8, 0))
@@ -248,9 +279,7 @@ class SessionCenter(ttk.Frame):
         ttk.Label(panel, text='Para OpenKore, informe o executável ou perl.exe e o script nos argumentos.\nArgumentos são salvos em texto simples.', wraplength=490).grid(row=5, column=0, columnspan=3, sticky='w', pady=10)
         minimize = tk.BooleanVar(value=p.get('minimize_background', True))
         ttk.Checkbutton(panel, text='Minimizar client em segundo plano para reduzir renderização', variable=minimize).grid(row=6, column=0, columnspan=3, sticky='w', pady=6)
-        scale = tk.StringVar(value=str(p.get('render_scale', 100)))
-        ttk.Label(panel, text='Tamanho da janela incorporada (%)').grid(row=7, column=0, sticky='w')
-        ttk.Combobox(panel, textvariable=scale, values=('50', '75', '100'), state='readonly', width=8).grid(row=7, column=1, sticky='w')
+        ttk.Label(panel, text='O tamanho da janela é ajustado pelas alças na sessão.', wraplength=440).grid(row=7, column=0, columnspan=3, sticky='w', pady=5)
         kore_shortcut = tk.StringVar(value=p.get('kore_shortcut', ''))
         kore_profile = tk.StringVar(value=p.get('kore_profile', ''))
         ttk.Label(panel, text='Atalho GordoKore').grid(row=8, column=0, sticky='w', pady=5)
@@ -280,14 +309,12 @@ class SessionCenter(ttk.Frame):
         ttk.Button(panel, text='Procurar', command=browse_kore).grid(row=8, column=2, padx=8)
         ttk.Button(panel, text='Carregar', command=read_kore_profiles).grid(row=9, column=2, padx=8)
         if kore_shortcut.get(): read_kore_profiles()
-        if not existing:
-            fields['kind'].trace_add('write', lambda *_: scale.set('75' if fields['kind'].get() == 'Client' else '100'))
         def save():
             q = {k: v.get().strip() for k, v in fields.items()}
             q['kind'] = 'client' if q['kind'] == 'Client' else 'console'
             q['id'] = p['id']
             q['minimize_background'] = minimize.get()
-            q['render_scale'] = int(scale.get())
+            q['window_fraction'] = p.get('window_fraction', 1.0)
             if q['kind'] == 'client' and kore_shortcut.get().strip():
                 if not kore_profile.get():
                     messagebox.showerror('GordoKore', 'Selecione o perfil do GordoKore.', parent=dialog); return
@@ -328,7 +355,7 @@ class SessionCenter(ttk.Frame):
         ident = p['id']
         if ident not in self.sessions and p['kind'] == 'client' and p.get('kore_shortcut'):
             try:
-                command = kore_command(p['kore_shortcut'], p.get('kore_profile', ''))
+                command = prepare_kore_command(kore_command(p['kore_shortcut'], p.get('kore_profile', '')), self.path.parent)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 messagebox.showerror('GordoKore', str(exc), parent=self); return
             console_id = ident + ':kore'
@@ -346,6 +373,8 @@ class SessionCenter(ttk.Frame):
         ident = p['id']
         if ident in self.sessions:
             self.tabs.select(self.sessions[ident]['page']); return
+        native = bool(command and command[0][-1] == '--interface=Console')
+        piped = bool(command and not native)
         try:
             exe = p['exe']
             args = p['args']
@@ -361,7 +390,7 @@ class SessionCenter(ttk.Frame):
                 env = None
                 if command:
                     argv, cwd, env = command
-                if command:
+                if native:
                     proc = subprocess.Popen(argv, cwd=cwd, env=env, creationflags=subprocess.CREATE_NEW_CONSOLE)
                 else:
                     proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -372,9 +401,9 @@ class SessionCenter(ttk.Frame):
             messagebox.showerror('Falha ao abrir', str(exc), parent=self); return
         page = ttk.Frame(self.tabs)
         self.tabs.add(page, text=p['name']); self.tabs.select(page)
-        s = dict(proc=proc, page=page, kind=p['kind'], native=bool(command), saved=None, detached=False, background_hwnd=None, economy=False, render_scale=p.get('render_scale', 100), minimize_background=p.get('minimize_background', True))
+        s = dict(proc=proc, page=page, kind=p['kind'], native=native, saved=None, detached=False, background_hwnd=None, economy=False, minimize_background=p.get('minimize_background', True))
         self.sessions[ident] = s
-        if command:
+        if native:
             container = tk.Frame(page, bg='#142E34', width=400, height=250)
             container.pack(fill='both', expand=True); container.pack_propagate(False)
             label = tk.Label(container, text='Aguardando console GordoKore…', bg='#142E34', fg='white')
@@ -395,7 +424,7 @@ class SessionCenter(ttk.Frame):
                 line = entry.get()
                 if proc.poll() is not None: return
                 try:
-                    proc.stdin.write((line + '\r\n').encode(self.encoding(), errors='replace')); proc.stdin.flush()
+                    proc.stdin.write((line + '\r\n').encode('utf-8' if piped else self.encoding(), errors='replace')); proc.stdin.flush()
                 except (OSError, ValueError): return
                 entry.delete(0, 'end')
                 if line: s['history'].append(line)
@@ -407,12 +436,25 @@ class SessionCenter(ttk.Frame):
                 return 'break'
             entry.bind('<Return>', send)
             entry.bind('<Up>', lambda _: history(-1)); entry.bind('<Down>', lambda _: history(1))
-            threading.Thread(target=self.read_console, args=(ident, proc), daemon=True).start()
+            threading.Thread(target=self.read_console, args=(ident, proc, 'utf-8' if piped else None), daemon=True).start()
             entry.focus_set()
         else:
-            container = tk.Frame(page, bg='#142E34', width=400, height=250)
+            import re
+            def dimension(flag):
+                match = re.search(r'(?:^|\s)-' + flag + r'\s+(\d+)(?:\s|$)', args)
+                return int(match.group(1)) if match else None
+            w, h = dimension('w'), dimension('h')
+            ratio = w / h if w and h else None
+            def save_size(fraction):
+                if self.load_error: return
+                p['window_fraction'] = round(fraction, 4)
+                try: save_profiles(self.path, self.profiles)
+                except OSError as exc: messagebox.showerror('Tamanho da janela', str(exc), parent=self)
+                self.hint.configure(text=f'Área da janela ajustada · {round(fraction * 100)}% do espaço disponível.')
+            container = ClientViewport(page, fraction=p.get('window_fraction', 1.0),
+                                       ratio=ratio or 16/9, on_change=save_size)
             container.pack(fill='both', expand=True)
-            container.pack_propagate(False)
+            s['ratio_known'] = bool(ratio)
             label = tk.Label(container, text='Aguardando a janela do client…', bg='#142E34', fg='white')
             label.place(relx=.5, rely=.5, anchor='center')
             s.update(container=container, label=label)
@@ -421,31 +463,31 @@ class SessionCenter(ttk.Frame):
         return True
 
     def find_console(self, ident, proc):
-        # AttachConsole é executado em um auxiliar para preservar o console do aplicativo.
-        code = ("import ctypes,sys; k=ctypes.WinDLL('kernel32'); "
-                "k.GetConsoleWindow.restype=ctypes.c_void_p; "
-                "ok=k.AttachConsole(int(sys.argv[1])); "
-                "print(k.GetConsoleWindow() or 0 if ok else 0)")
+        # Uma única consulta para instalações que usam o console nativo.
+        code = ("import ctypes,sys,time\n"
+                "k=ctypes.WinDLL('kernel32')\n"
+                "k.GetConsoleWindow.restype=ctypes.c_void_p\n"
+                "for _ in range(8):\n"
+                " if k.AttachConsole(int(sys.argv[1])): break\n"
+                " time.sleep(.25)\n"
+                "print(k.GetConsoleWindow() or 0)\n")
         python = Path(sys.executable)
         if python.name.lower() == 'pythonw.exe': python = python.with_name('python.exe')
-        for _ in range(30):
-            if proc.poll() is not None: return
-            try:
-                result = subprocess.run([str(python), '-c', code, str(proc.pid)], capture_output=True,
-                                        timeout=3, creationflags=subprocess.CREATE_NO_WINDOW)
-                hwnd = int(result.stdout.strip() or b'0')
-                if hwnd and self.host.user.IsWindowVisible(hwnd):
-                    self.console_handles.put((ident, proc.pid, hwnd)); return
-            except (OSError, ValueError, subprocess.SubprocessError): pass
-            time.sleep(.4)
-        self.console_handles.put((ident, proc.pid, 0))
+        hwnd = 0
+        try:
+            result = subprocess.run([str(python), '-c', code, str(proc.pid)], capture_output=True,
+                                    timeout=4, creationflags=subprocess.CREATE_NO_WINDOW)
+            candidate = int(result.stdout.strip() or b'0')
+            if candidate and self.host.user.IsWindowVisible(candidate): hwnd = candidate
+        except (OSError, ValueError, subprocess.SubprocessError): pass
+        self.console_handles.put((ident, proc.pid, hwnd))
 
     @staticmethod
     def encoding():
         return 'cp' + str(C.WinDLL('kernel32').GetOEMCP())
 
-    def read_console(self, ident, proc):
-        decoder = codecs.getincrementaldecoder(self.encoding())(errors='replace')
+    def read_console(self, ident, proc, encoding=None):
+        decoder = codecs.getincrementaldecoder(encoding or self.encoding())(errors='replace')
         try:
             while True:
                 data = os.read(proc.stdout.fileno(), 4096)
@@ -465,7 +507,10 @@ class SessionCenter(ttk.Frame):
                 s = self.sessions.get(ident)
                 if not s or s['proc'].pid != pid: continue
                 out = s['output']; out.configure(state='normal'); out.insert('end', data)
-                if int(out.index('end-1c').split('.')[0]) > 5000: out.delete('1.0', '1000.0')
+                s['output_chars'] = s.get('output_chars', 0) + len(data)
+                if s['output_chars'] > 250000:
+                    out.delete('1.0', 'end-200000c')
+                    s['output_chars'] = 200000
                 out.see('end'); out.configure(state='disabled')
         except queue.Empty: pass
         try:
@@ -523,6 +568,7 @@ class SessionCenter(ttk.Frame):
                 if not hwnd or not self.host.user.IsWindow(hwnd):
                     if s['saved']:
                         hwnd = s['saved'][0]
+                        container.clear_host()
                         self.host.detach(s['saved']); s['saved'] = None
                     else:
                         hwnd = self.host.find(proc.pid)
@@ -544,6 +590,11 @@ class SessionCenter(ttk.Frame):
                 if hwnd:
                     try:
                         s['saved'] = self.host.attach(hwnd, container.winfo_id())
+                        if not s.get('ratio_known'):
+                            width, height = s['saved'][5:7]
+                            if width > 0 and height > 0: container.ratio = width / height
+                            s['ratio_known'] = True
+                        container.set_host(self.host, hwnd)
                         s['label'].place_forget()
                     except OSError as exc:
                         s['detached'] = True
@@ -551,19 +602,20 @@ class SessionCenter(ttk.Frame):
             if s['saved']:
                 hwnd = s['saved'][0]
                 if self.host.user.IsWindow(hwnd):
-                    size = (container.winfo_width(), container.winfo_height())
-                    if size != s.get('size'):
-                        scale = s.get('render_scale', 100) / 100
-                        width, height = max(1, int(size[0] * scale)), max(1, int(size[1] * scale))
-                        self.host.resize(hwnd, width, height, (size[0] - width) // 2, (size[1] - height) // 2)
-                        s['size'] = size
+                    container.set_host(self.host, hwnd)
                 else:
+                    container.clear_host()
                     s['saved'] = None; s.pop('size', None)
         self.after(200, self.tick)
 
     def current(self):
         tab = self.tabs.select()
         return next(((i, s) for i, s in self.sessions.items() if str(s['page']) == tab), (None, None))
+
+    def fit_selected(self):
+        _, s = self.current()
+        if s and s['kind'] == 'client' and not s['detached']:
+            s['container'].fit()
 
     def economy_selected(self):
         _, s = self.current()
@@ -579,6 +631,7 @@ class SessionCenter(ttk.Frame):
         _, s = self.current()
         if not s or s['kind'] != 'client': return
         if s['saved']:
+            s['container'].clear_host()
             self.host.detach(s['saved']); s['saved'] = None
             s['detached'] = True
             s['economy'] = False
