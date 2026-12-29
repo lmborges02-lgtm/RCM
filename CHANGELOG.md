@@ -2,17 +2,21 @@
 
 ## Não lançado
 
+- Client e console abrem em janelas independentes, com monitoramento e recuperação pela central.
+- A troca de sessão deixa as janelas intactas. Os botões trazem cada janela à frente quando solicitados.
+- Ao fechar o monitor, é possível manter os processos externos abertos sem recuperação automática.
+
 - Corrige a interrupção da atualização da central ao percorrer consoles sem monitor próprio.
 - Registra exceções do ciclo de interface e mantém a atualização agendada.
 
-- Tema escuro, busca de perfis, console recolhível e tela cheia.
+- Tema escuro, busca de perfis e tela cheia.
 - Diagnóstico de CPU, memória, GPU opcional e estimativa de carga de plugins.
 - Recuperação com confirmação de janela, espera progressiva e linha do tempo.
 - Saída de console limitada, atualização em lotes e rotação do diário.
 - Notificações de janelas com consulta periódica de reserva.
 
 - Monitoramento automático das sessões vinculadas pelo status do console GordoKore.
-- Recuperação do client no mesmo contêiner, com escalonamento para console e client.
+- Recuperação do client com escalonamento para console e client.
 - Foco do teclado para o client selecionado e painel de monitoramento por sessão.
 
 - Arquivo de status separado por profile do OpenKore em uma instalação compartilhada, mantendo o caminho antigo para instalações sem profile.

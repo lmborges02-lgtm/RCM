@@ -20,7 +20,7 @@ class SessionUITests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             client_file = base / 'client.py'
-            client_file.write_text("import tkinter as tk\nr=tk.Tk()\nr.geometry('640x360')\nr.mainloop()\n")
+            client_file.write_text("import tkinter as tk\nr=tk.Tk()\nr.geometry('640x360+5000+5000')\nr.mainloop()\n")
             console_file = base / 'console.py'
             console_file.write_text(
                 "import json, time\n"
@@ -44,6 +44,8 @@ class SessionUITests(unittest.TestCase):
                 console = new_profile('console')
                 try:
                     root.update()
+                    spawn = center.spawn_console
+                    center.spawn_console = lambda *a, **kw: spawn(*a, **kw, _hidden=True)
                     center.launch_profile(console, ([sys.executable, '-u', str(console_file)],
                                                     str(base), os.environ.copy()))
                     center.sessions[console['id']]['group'] = client['id']
@@ -57,9 +59,9 @@ class SessionUITests(unittest.TestCase):
                         root.update(); time.sleep(.01)
                     self.assertFalse(errors, '\n'.join(errors))
                     self.assertNotIn('Falha interna na central', app.log.get('1.0', 'end'))
-                    self.assertTrue(session['saved'], 'Client não incorporado')
+                    self.assertTrue(session['hwnd'], 'Janela externa não localizada')
                     self.assertIsNotNone(session['watch'].report)
-                    self.assertIn('console ativo', center.sessions[console['id']]['output'].get('1.0', 'end'))
+                    self.assertTrue(center.sessions[console['id']].get('child_pid'))
                     self.assertIn('1 ONLINE', app.phase.cget('text'))
                     self.assertEqual(app.monitor_table.get_children(), (client['id'],))
                 finally:
