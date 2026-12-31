@@ -2,6 +2,8 @@
 
 ## Não lançado
 
+- Minimização opcional do client e do console após a conexão, com configuração por perfil e reaplicação após reinícios.
+
 - Client e console abrem em janelas independentes, com monitoramento e recuperação pela central.
 - A troca de sessão deixa as janelas intactas. Os botões trazem cada janela à frente quando solicitados.
 - Ao fechar o monitor, é possível manter os processos externos abertos sem recuperação automática.

@@ -37,6 +37,8 @@ Em **Editar perfil**, habilite **Medir memória ao carregar plugins na próxima 
 
 Trocar de sessão na central não minimiza nem restaura as janelas. Use **Trazer client** ou **Trazer console** para trazê-las à frente. Também é possível usar Alt+Tab e os controles de tamanho do Windows. Os atalhos do jogo funcionam com o foco na janela do client.
 
+Por padrão, após o console indicar conexão e a janela do client estabilizar, a central minimiza o client e o console uma vez. A opção **Minimizar client e console após conectar** pode ser desativada em **Editar perfil**. Após um reinício automático, as novas janelas também são minimizadas quando a sessão conectar. Restaurar uma janela manualmente não dispara outra minimização. Se o Windows não expuser uma janela de console individual, a central registra o aviso e a janela deve ser minimizada manualmente.
+
 Na central, **Ctrl+F** busca perfis, **Ctrl + tecla de crase** traz o console e **F11** alterna a tela cheia do gerenciador. Use o botão **Sair da tela cheia** ou Esc quando o foco estiver no gerenciador. Ao fechar o monitor, é possível manter as janelas abertas. Nesse caso, a recuperação automática para e as sessões não são reconectadas ao reabrir o monitor.
 
 ## Outros recursos

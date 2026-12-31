@@ -18,6 +18,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from session_layout import SessionSelector
 from session_monitor import ConsoleStream, ConsoleWatch, profile_config
+from session_minimize import StartupMinimizer
 from session_bridge import StatusBridge, WindowsJob
 from session_metrics import process_sample, gpu_3d_samples
 from session_windows import WindowEvents
@@ -46,7 +47,7 @@ def save_profiles(path, profiles):
 
 def new_profile(kind='console'):
     return dict(id=str(uuid.uuid4()), name='Console CMD' if kind == 'console' else 'Novo client',
-                kind=kind, minimize_background=True, window_fraction=1.0, exe=os.environ.get('COMSPEC', 'cmd.exe') if kind == 'console' else '',
+                kind=kind, minimize_background=True, minimize_after_load=True, window_fraction=1.0, exe=os.environ.get('COMSPEC', 'cmd.exe') if kind == 'console' else '',
                 args='/D /Q /K' if kind == 'console' else '', cwd='')
 
 
@@ -151,6 +152,11 @@ class WindowHost:
     def minimize(self, hwnd):
         if not hwnd or not self.user.IsWindow(hwnd): return False
         return bool(self.user.ShowWindowAsync(hwnd, 9 if self.user.IsIconic(hwnd) else 6))
+
+    def minimize_only(self, hwnd):
+        if not hwnd or not self.user.IsWindow(hwnd) or not self.user.IsWindowVisible(hwnd): return False
+        if self.user.IsIconic(hwnd): return True
+        return bool(self.user.ShowWindowAsync(hwnd, 7))
 
 
 class SessionCenter(ttk.Frame):
@@ -420,6 +426,7 @@ class SessionCenter(ttk.Frame):
                 messagebox.showerror('Monitoramento', 'Offline: 15–600 s. Inatividade: 60–3600 s.', parent=dialog); return
             q['monitor_offline_seconds'], q['monitor_idle_seconds'] = off, inactive
             q['monitor_recover_idle'] = recover_idle.get()
+            q['minimize_after_load'] = minimize_after_load.get()
             q['monitor_profile_plugins'] = profile_plugins.get()
             if q['kind'] == 'client' and kore_shortcut.get().strip():
                 if not kore_profile.get():
@@ -440,11 +447,19 @@ class SessionCenter(ttk.Frame):
         ttk.Spinbox(panel, from_=60, to=3600, textvariable=idle, width=10).grid(row=11, column=1, sticky='w')
         recover_idle = tk.BooleanVar(value=p.get('monitor_recover_idle', True))
         profile_plugins = tk.BooleanVar(value=p.get('monitor_profile_plugins', False))
+        minimize_after_load = tk.BooleanVar(value=p.get('minimize_after_load', True))
         ttk.Checkbutton(panel, text='Recuperar por inatividade do console', variable=recover_idle).grid(
             row=12, column=0, columnspan=3, sticky='w', pady=4)
         ttk.Checkbutton(panel, text='Medir memória ao carregar plugins na próxima abertura',
                         variable=profile_plugins).grid(row=13, column=0, columnspan=3, sticky='w', pady=4)
-        ttk.Button(panel, text='Salvar', command=save).grid(row=14, column=2, sticky='e')
+        minimize_option = ttk.Checkbutton(panel, text='Minimizar client e console após conectar',
+                                          variable=minimize_after_load)
+        minimize_option.grid(row=14, column=0, columnspan=3, sticky='w', pady=4)
+        def update_minimize_option(*_):
+            minimize_option.state(['!disabled'] if fields['kind'].get() == 'Client' else ['disabled'])
+        fields['kind'].trace_add('write', update_minimize_option)
+        update_minimize_option()
+        ttk.Button(panel, text='Salvar', command=save).grid(row=15, column=2, sticky='e')
         dialog.bind('<Escape>', lambda _: dialog.destroy())
 
     def delete(self):
@@ -495,6 +510,7 @@ class SessionCenter(ttk.Frame):
                 self.sessions[ident]['console_id'] = console_id
                 self.sessions[ident]['watch'] = ConsoleWatch(
                     time.monotonic(), profile_config(p), recover_idle=p.get('monitor_recover_idle', True))
+                self.sessions[ident]['startup_minimizer'] = StartupMinimizer(p.get('minimize_after_load', True))
                 self.present_sessions()
             else:
                 self.finish(console_id)
@@ -627,11 +643,17 @@ class SessionCenter(ttk.Frame):
                 if not hwnd and proc.poll() is None and time.monotonic() >= session.get('next_find', 0):
                     session['hwnd'] = self.host.find(proc.pid)
                     session['next_find'] = time.monotonic() + 1
+                hwnd = session.get('hwnd')
+                iconic = bool(hwnd and self.host.user.IsWindow(hwnd) and self.host.user.IsIconic(hwnd))
+                if iconic != bool(session.get('economy')):
+                    session['economy'] = iconic
+                    self.metrics_next = self.gpu_next = 0
             watch = session.get('watch')
             if watch:
                 watch.client_exited = proc.poll() is not None and not session.get('recovering')
                 watch.window_ready = bool(session.get('hwnd')) if not watch.client_exited else False
         self.run_monitors()
+        self.minimize_loaded_sessions()
         for session in self.sessions.values():
             proc = session['proc']
             watch = session.get('watch')
@@ -640,6 +662,31 @@ class SessionCenter(ttk.Frame):
                 state += ' · aguardando janela'
             text = f'{state} · PID {proc.pid}'
             if session['card_status'].cget('text') != text: session['card_status'].configure(text=text)
+
+    def minimize_loaded_sessions(self):
+        now = time.monotonic()
+        for client in self.sessions.values():
+            minimizer = client.get('startup_minimizer')
+            watch = client.get('watch')
+            if not minimizer or not watch: continue
+            console = self.sessions.get(client.get('console_id'))
+            if not console: continue
+            client_proc, console_proc = client['proc'], console['proc']
+            ready = (client_proc.poll() is None and console_proc.poll() is None
+                     and not client.get('recovering') and not watch.incident
+                     and watch.report is not None and watch.report['phase'] == 'ready'
+                     and watch.report['state'] == 'online' and watch.last_report is not None
+                     and now - watch.last_report <= watch.config.stale)
+            events = minimizer.update(now, ready, client_proc.pid, client.get('hwnd'),
+                                      console_proc.pid, console.get('hwnd'), self.host.minimize_only)
+            for role, outcome in events:
+                if outcome == 'minimized':
+                    if role == 'client':
+                        client['economy'] = True
+                        self.metrics_next = self.gpu_next = 0
+                    self.log_monitor(client, f'{"Client" if role == "client" else "Console"} minimizado após conectar')
+                else:
+                    self.log_monitor(client, f'Não foi possível minimizar a janela de {role}. Use os controles do Windows.')
 
     @staticmethod
     def metric_pid(session):

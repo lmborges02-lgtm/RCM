@@ -24,6 +24,8 @@ O client e o console são janelas independentes. Use **Trazer client**, **Trazer
 
 O console vinculado usa um relay local para encaminhar o status à central. Encerrar a sessão pela central encerra os processos vinculados. Ao fechar o monitor, escolha manter as janelas se quiser continuar usando-as sem recuperação automática. A central não reanexa sessões que permaneceram abertas após seu fechamento.
 
+A opção **Minimizar client e console após conectar** fica em **Editar perfil** e vem ativada por padrão. A central aguarda o status online e a estabilização da janela antes de minimizar. A ação ocorre uma vez por processo, inclusive após recuperação. Se o console estiver em um terminal sem janela individual acessível, a central registra o aviso para minimização manual.
+
 O plugin `plugins/rcm_status.pl` e o arquivo JSON continuam disponíveis para instalações antigas. A central de sessões usa o status do console.
 
 ## Diagnóstico de desempenho
