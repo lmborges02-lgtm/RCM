@@ -67,65 +67,42 @@ class ActivityTests(unittest.TestCase):
 
 
 class QueueTests(unittest.TestCase):
-    def scenario(self, kind, interval=60):
-        m = module(); clock = SimpleNamespace(now=0)
-        launches, kills, samples = [], [], {}
-        inventory = {} if kind == 'closed' else {
-            i: {'ProcessId': 100 + i, 'CreationDate': str(i), 'client': str(i)} for i in range(5)}
-        outer = self
+    def scenario(self, kind):
+        m = module()
+        clock = SimpleNamespace(now=0)
         class Stop:
             stopped = False
             def is_set(self): return self.stopped
             def set(self): self.stopped = True
             def wait(self, seconds):
                 clock.now += seconds
-                outer.assertLess(clock.now, 2000, 'Fila não concluiu a simulação')
+                if clock.now >= 200: self.stopped = True
         stop = Stop()
+        inventory = {} if kind == 'closed' else {
+            i: {'ProcessId': 100+i, 'CreationDate': str(i), 'client': str(i)} for i in range(5)}
         m.time = SimpleNamespace(monotonic=lambda: clock.now)
         m.processes = lambda: list(inventory.values())
         m.resolve = lambda path: {'Target': 'Ragexe.exe', 'Arguments': path.split('.')[0]}
         m.matches = lambda proc, target: proc['client'] == target['Arguments']
-        m.argv = lambda text: text.split()
-        m.crash_processes = lambda: {
-            p['ProcessId'] for p in inventory.values() if kind == 'crash' and p['ProcessId'] < 500}
+        m.argv = lambda value: value.split()
+        m.crash_processes = lambda: {p['ProcessId'] for p in inventory.values() if kind == 'crash'}
+        samples = {}
         def capture(pid, _):
             samples[pid] = samples.get(pid, 0) + 1
             return bytes([10 if samples[pid] == 1 else 30] * 300)
         m.read_capture = capture
-        def terminate(proc):
-            kills.append((clock.now, proc['client']))
-            del inventory[int(proc['client'])]
-        m.terminate_checked = terminate
-        def launch(path):
-            i = int(path.split('.')[0]); launches.append((clock.now, i))
-            inventory[i] = {'ProcessId': 500 + i, 'CreationDate': 'new' + str(i), 'client': str(i)}
-            if len(launches) == 5: stop.set()
-        m.os = SimpleNamespace(path=SimpleNamespace(normcase=lambda value: value), startfile=launch)
-        app = SimpleNamespace(
-            items=[{'name': str(i), 'path': str(i) + '.lnk', 'enabled': True,
-                    'visual': kind == 'frozen', 'roi': [0, 0, 100, 100], 'timeout': 30} for i in range(5)],
-            settings={'restart_interval': interval}, events=queue.Queue(), stop=stop, is_admin=True)
+        def unexpected(*_): self.fail('Monitor legado tentou alterar processos')
+        m.terminate_checked = unexpected
+        m.os = SimpleNamespace(path=SimpleNamespace(normcase=lambda x: x), startfile=unexpected)
+        app = SimpleNamespace(items=[{'name': str(i), 'path': str(i)+'.lnk', 'enabled': True,
+                    'visual': kind == 'frozen', 'roi': [0,0,100,100], 'timeout': 30} for i in range(5)],
+                    settings={'restart_interval': 60}, events=queue.Queue(), stop=stop, is_admin=True)
         m.App.run(app)
-        self.assertEqual(len(launches), 5)
-        self.assertEqual(len({i for _, i in launches}), 5)
-        for previous, current in zip(launches, launches[1:]):
-            self.assertGreaterEqual(current[0] - previous[0], interval)
-        if kind == 'crash':
-            self.assertGreaterEqual(launches[0][0], 10)
-            self.assertLess(launches[0][0], 90)
-        self.assertEqual(len(kills), 0 if kind == 'closed' else 5)
+        self.assertTrue(any('processo preservado' in str(e) for e in list(app.events.queue)))
 
-    def test_five_closed_clients_restart_in_sequence(self):
-        self.scenario('closed')
-
-    def test_five_frozen_clients_restart_in_sequence(self):
-        self.scenario('frozen')
-
-    def test_crashes_restart_without_visual_detection(self):
-        self.scenario('crash')
-
-    def test_configured_interval_is_respected(self):
-        self.scenario('closed', interval=120)
+    def test_legacy_alerts_never_restart(self):
+        for kind in ('closed', 'frozen', 'crash'):
+            with self.subTest(kind=kind): self.scenario(kind)
 
     def test_process_query_failure_never_launches_clients(self):
         m = module(); events = queue.Queue()
@@ -134,16 +111,12 @@ class QueueTests(unittest.TestCase):
             def is_set(self): return self.stopped
             def wait(self, _): self.stopped = True
         def fail(): raise RuntimeError('Consulta indisponível')
-        def unexpected(*_): self.fail('Uma ação foi executada sem leitura de processos')
         m.resolve = lambda _: {'Target': 'Ragexe.exe', 'Arguments': ''}
         m.processes = fail
-        m.terminate_checked = unexpected
-        m.os = SimpleNamespace(startfile=unexpected)
         app = SimpleNamespace(items=[{'name': 'Teste', 'path': 'ficticio.lnk', 'enabled': True}],
                               events=events, stop=Stop(), settings={'restart_interval': 60})
         m.App.run(app)
         self.assertTrue(any('Falha na leitura de processos' in str(event) for event in list(events.queue)))
-
 
 if __name__ == '__main__':
     unittest.main()

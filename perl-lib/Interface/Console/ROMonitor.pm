@@ -84,10 +84,13 @@ sub emit_status {
     my $sequence = ++$self->{sequence};
     my $activity = $self->{activity};
     my $errors = $self->{errors};
+    my $tele = $self->{teleport_timeouts} || 0;
+    my $move = $self->{move_timeouts} || 0;
+    my $sources = join(',', @{$self->{error_sources} || []});
     my $output = $self->{output};
     unless ($ENV{RO_MONITOR_DIAGNOSTICS}) {
         print {$output} "\x1eRCM_STATUS " .
-            qq({"version":1,"phase":"$phase","state":"$state","sequence":$sequence,"activity":$activity,"errors":$errors}) . "\x1f";
+            qq({"version":1,"phase":"$phase","state":"$state","sequence":$sequence,"activity":$activity,"errors":$errors,"teleport_timeouts":$tele,"move_timeouts":$move,"error_sources":"$sources"}) . "\x1f";
         return;
     }
     my @loaded;
@@ -109,7 +112,7 @@ sub emit_status {
     });
     $extra =~ s/^\{//;
     print {$output} "\x1eRCM_STATUS " .
-        qq({"version":1,"phase":"$phase","state":"$state","sequence":$sequence,"activity":$activity,"errors":$errors,) . $extra . "\x1f";
+        qq({"version":1,"phase":"$phase","state":"$state","sequence":$sequence,"activity":$activity,"errors":$errors,"teleport_timeouts":$tele,"move_timeouts":$move,"error_sources":"$sources",) . $extra . "\x1f";
 }
 
 sub getInput {
@@ -143,7 +146,34 @@ sub getInput {
 
 sub writeOutput {
     my ($self, $type, $message, $domain) = @_;
-    ++$self->{errors} if $self->{telemetry} && defined($type) && $type eq 'error';
+    if ($self->{telemetry} && defined($type) && $type eq 'error') {
+        # Keep sprite 11 visible without triggering automatic recovery.
+        my $busy = defined($domain) && $domain eq 'console' && defined($message)
+            && $message =~ /\A(?:\[\d{4}\.\d\d\.\d\d \d\d:\d\d:\d\d\.\d+\] )?NPC or Teleport in queue, finish and try again\s*\z/;
+        my $sprite = defined($domain) && $domain eq 'parseMsg_statuslook'
+            && defined($message) && $message =~ /\A[^\r\n]* changed unknown sprite type \(11\), write about it to OpenKore developer\s*\z/;
+        # Repeated task failures may belong to one delay. Preserve raw counts
+        # but count at most one per 10s toward the five-error restart rule.
+        my $duplicate = 0;
+        if (defined($domain) && $domain eq 'console' && defined($message)
+                && $message =~ /\A[^\r\n]+ tried too long to (teleport|move)\s*\z/) {
+            ++$self->{$1 . '_timeouts'};
+            my $now = time;
+            $duplicate = defined($self->{last_task_error}) && $now >= $self->{last_task_error}
+                && $now - $self->{last_task_error} < 10;
+            $self->{last_task_error} = $now unless $duplicate;
+        }
+        unless ($busy || $sprite || $duplicate) {
+            ++$self->{errors};
+            # Log::error caller, without message text or absolute paths.
+            my (undef, $file, $line) = caller(2);
+            my ($base) = ($file || '') =~ m{([^/\\]+)$};
+            $base = 'unknown' unless defined($base) && $base =~ /\A[A-Za-z0-9_.-]{1,64}\z/;
+            my $sources = $self->{error_sources} ||= [];
+            push @$sources, $base . ':' . ($line || 0);
+            shift @$sources if @$sources > 5;
+        }
+    }
     if ($self->{telemetry} && defined($message) && $message =~ /\S/ && (!defined($type) || $type ne 'error')) {
         # Mensagens repetidas sem mudança não renovam o sinal de atividade.
         if (!defined($self->{last_message}) || $message ne $self->{last_message}) {

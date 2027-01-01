@@ -17,13 +17,13 @@ A central inicia o GordoKore com o perfil escolhido e abre o client associado. O
 
 ## Monitoramento das sessões
 
-A aba **Monitoramento** mostra os estados e as tentativas de cada sessão. O adaptador do console fornece o estado de conexão, a atividade e os erros. A recuperação usa apenas esses sinais.
+A aba **Monitoramento** mostra os estados de cada sessão pelo status do console GordoKore. Por padrão, o monitor preserva os processos e apenas informa problemas.
 
-Depois de uma tolerância inicial de 180 s, uma desconexão persistente por 45 s pode reiniciar o client. A inatividade do console por 300 s, erros repetidos, falta de status ou encerramento do client também podem disparar a recuperação. A recuperação por inatividade pode ser desativada por perfil. Se o client não recuperar em 90 s, a central reinicia o console e o client em janelas independentes.
+A recuperação automática pode ser habilitada em **Editar perfil**. Quando habilitada, exige conexão online anterior e pelo menos 120 s de estado offline contínuo com status recente, além da tolerância inicial de 180 s. Permite uma única tentativa de reiniciar o client por sessão. O console permanece aberto. Se a recuperação falhar ou uma nova desconexão persistir, a central solicita intervenção manual. Rearmar exige confirmação.
 
-Os tempos de desconexão e inatividade podem ser ajustados em **Editar perfil**. Sessões silenciosas podem atingir o limite de inatividade mesmo funcionando normalmente. Um jogo travado com o console ainda ativo pode passar despercebido. A central confirma a janela antes de concluir a recuperação, aumenta a espera entre tentativas e bloqueia a recuperação após três tentativas em 15 minutos, até rearmar a sessão. A recuperação pode ser pausada no painel Monitoramento ou no menu Mais.
+Erros de tarefas, silêncio, status indisponível e janela temporariamente ausente não encerram processos. O monitor legado apenas alerta. O estado do jogo depende do sinal do OpenKore e pode divergir da janela. Consulte o [guia](docs/OPENKORE.md).
 
-Consulte o [guia de monitoramento](docs/OPENKORE.md) para detalhes e limites.
+Na central, **Iniciar todos** e **Iniciar marcados** abrem perfis em fila, com intervalo entre aberturas. **Mais → Encerrar todos os processos** solicita confirmação antes de encerrar as sessões.
 
 ## Interface e diagnóstico
 

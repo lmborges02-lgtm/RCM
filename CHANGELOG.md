@@ -2,6 +2,11 @@
 
 ## Não lançado
 
+- Corrige ciclos de reinício causados por erros de tarefas, silêncio e janelas temporariamente ausentes.
+- A recuperação automática fica desativada por padrão. Quando habilitada, permite uma única tentativa do client após desconexão confirmada, sem encerrar o console.
+- O monitor legado passa a emitir somente alertas. A versão aparece no título da aplicação.
+- Inclui no repositório a abertura em lote e os diagnósticos de tarefas disponíveis na instalação local.
+
 - Minimização opcional do client e do console após a conexão, com configuração por perfil e reaplicação após reinícios.
 
 - Client e console abrem em janelas independentes, com monitoramento e recuperação pela central.

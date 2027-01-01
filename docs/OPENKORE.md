@@ -6,13 +6,16 @@ O adaptador `Console::ROMonitor` envia pelo pipe do console um status a cada doi
 
 ## Recuperação
 
-- Após a tolerância inicial de 180 segundos, uma desconexão persistente por 45 segundos inicia a recuperação. A tolerância offline pode ser alterada em **Editar perfil**.
-- A inatividade de saída do console por 300 segundos também inicia a recuperação. Ajuste o tempo no perfil ou desative a recuperação por inatividade se o console costuma ficar silencioso.
-- Ausência de status por 20 segundos após a inicialização, estado desconhecido persistente e cinco erros em 60 segundos também são sinais de falha.
-- A central aguarda a janela independente do client antes de concluir uma recuperação. Ela reinicia primeiro o client. Se o console não indicar recuperação em até 90 segundos, reinicia o console e o client. Se o console encerrar, ambos são reiniciados diretamente.
-- As ações são espaçadas globalmente por 15 segundos. A espera por sessão cresce após tentativas repetidas. Após três tentativas em 15 minutos, a sessão fica bloqueada para recuperação automática até ser rearmada em **Monitoramento**.
+O padrão é monitorar e alertar, preservando os processos. Em **Editar perfil**, a opção de recuperação automática precisa ser habilitada e confirmada explicitamente.
 
-A aba **Monitoramento** mostra o estado e permite pausar, retomar ou rearmar cada sessão. Os eventos aparecem em **Eventos**. Mudanças de conexão também podem ser enviadas ao Discord quando configurado.
+- A recuperação exige uma conexão online anterior, status recente e pelo menos 120 segundos contínuos offline. A tolerância inicial é de 180 segundos.
+- Uma tentativa pode encerrar e reabrir somente o client. O console permanece aberto.
+- Após uma tentativa, novas falhas exigem intervenção manual. Se a conexão não voltar em 90 segundos, a recuperação fica bloqueada.
+- Erros de tarefas, silêncio do console, ausência de janela e perda de status geram informações de diagnóstico. Esses sinais não autorizam encerramento.
+- Para permitir outra tentativa, use a opção de rearmar e confirme. A central exige nova evidência online antes de recuperar.
+- O monitor legado apenas alerta e não encerra processos.
+
+A aba **Monitoramento** mostra o estado e permite pausar ou retomar verificações. Os eventos aparecem em **Eventos**. Mudanças de conexão também podem ser enviadas ao Discord quando configurado.
 
 ## Requisitos e limites
 

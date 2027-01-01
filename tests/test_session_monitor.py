@@ -30,91 +30,94 @@ class StreamTests(unittest.TestCase):
 
 
 class WatchTests(unittest.TestCase):
-    def make(self):
-        return ConsoleWatch(0, WatchConfig(startup=10, offline=5, stale=4, idle=12,
-                                           after_client=6, cooldown=2, max_actions=3, action_window=100))
+    def make(self, enabled=False):
+        return ConsoleWatch(0, WatchConfig(startup=180, offline=120, stale=20,
+                                           idle=12, after_client=30), auto_recover=enabled)
 
-    def test_offline_client_then_pair(self):
-        w = self.make()
-        w.receive(report(1, state='offline'), 0)
-        w.receive(report(2, state='offline'), 9)
-        self.assertIsNone(w.decide(9))
-        w.receive(report(3, state='offline'), 10)
-        self.assertEqual(w.decide(10), ('client', 'desconexão'))
-        w.action_started('client', 'desconexão', 10)
-        w.client_started(11)
-        w.receive(report(4, state='offline'), 15)
-        self.assertEqual(w.decide(17), ('pair', 'desconexão'))
-        w.action_started('pair', 'desconexão', 17)
-        w.reset_console(18)
-        w.receive(report(1, 1), 19)
-        self.assertIsNone(w.decide(19))
-        self.assertEqual(len(w.actions), 2)
+    def offline(self, w, start=10, end=140):
+        for t in range(start, end + 1, 10):
+            w.receive(report(t + 1, state='offline'), t)
 
-    def test_reconnect_cancels_escalation(self):
-        w = self.make()
-        w.receive(report(1, state='offline'), 0)
-        w.receive(report(2, state='offline'), 10)
-        w.action_started(*w.decide(10), 10)
-        w.client_started(11)
-        w.receive(report(3, 1), 12)
-        self.assertIsNone(w.decide(12))
-        self.assertIsNone(w.incident)
-
-    def test_idle_requires_new_activity_after_client_restart(self):
-        w = self.make()
-        for t in range(0, 13, 2): w.receive(report(t + 1), t)
-        self.assertEqual(w.decide(12), ('client', 'inatividade'))
-        w.action_started('client', 'inatividade', 12)
-        w.client_started(13)
-        w.receive(report(14), 14)
-        self.assertIsNone(w.decide(14))
-        w.receive(report(16, 1), 16)
-        self.assertIsNone(w.decide(16))
-        self.assertIsNone(w.incident)
-
-    def test_stale_closed_pause_and_limit(self):
+    def test_existing_profiles_only_alert_by_default(self):
         w = self.make()
         w.receive(report(1), 0)
-        self.assertEqual(w.decide(5), ('client', 'console sem resposta'))
+        self.offline(w, end=200)
+        self.assertIsNone(w.decide(200))
+        self.assertFalse(w.actions)
+        self.assertIn('Offline', w.detail)
+
+    def test_errors_silence_missing_window_and_stale_status_never_restart(self):
+        w = self.make(True)
+        w.window_ready = False
+        for t in range(0, 401, 10):
+            w.receive(dict(report(t + 1), errors=t), t)
+            self.assertIsNone(w.decide(t))
+        self.assertIsNone(w.decide(450))
+        w.client_exited = True
+        self.assertIsNone(w.decide(451))
         w.closed()
-        self.assertEqual(w.decide(5), ('pair', 'console encerrado'))
-        w.actions.extend([0, 1, 2])
-        self.assertIsNone(w.decide(5))
+        self.assertIsNone(w.decide(452))
         self.assertTrue(w.locked)
-        w.pause(6)
-        self.assertTrue(w.paused)
-        w.pause(7)
-        self.assertFalse(w.locked)
-        self.assertEqual(len(w.actions), 0)
 
-    def test_error_burst_escalates_only_if_errors_continue(self):
-        w = self.make()
-        first = report(1)
-        first['errors'] = 0
-        w.receive(first, 0)
-        burst = report(2)
-        burst['errors'] = 5
-        w.receive(burst, 2)
-        self.assertEqual(w.decide(2), ('client', 'erros repetidos no console'))
-        w.action_started('client', 'erros repetidos no console', 2)
-        w.client_started(3)
-        again = report(3)
-        again['errors'] = 6
-        w.receive(again, 4)
-        self.assertEqual(w.decide(9), ('pair', 'erros repetidos no console'))
-        quiet = report(4)
-        quiet['errors'] = 6
-        w.receive(quiet, 35)
-        self.assertIsNone(w.decide(35))
-        self.assertIsNone(w.incident)
+    def test_opt_in_requires_prior_online_and_continuous_fresh_offline(self):
+        w = self.make(True)
+        self.offline(w, end=200)
+        self.assertIsNone(w.decide(200))
+        w.receive(report(202), 201)
+        self.offline(w, start=210, end=320)
+        self.assertIsNone(w.decide(320))
+        w.receive(report(331, state='unknown'), 330)
+        self.offline(w, start=340, end=450)
+        self.assertIsNone(w.decide(450))
+        w.receive(report(461, state='offline'), 460)
+        self.assertEqual(w.decide(460), ('client', 'desconexão confirmada'))
+        self.assertIsNone(w.decide(481))
+        w.receive(report(501, state='offline'), 500)
+        self.assertEqual(w.offline_at, 500)
 
-    def test_duplicate_status_does_not_keep_alive(self):
-        w = self.make()
+    def test_only_one_client_restart_and_no_console_escalation(self):
+        w = self.make(True)
         w.receive(report(1), 0)
-        w.receive(report(1), 4)
-        self.assertEqual(w.decide(5), ('client', 'console sem resposta'))
+        self.offline(w, end=140)
+        # Loading grace must also have elapsed.
+        self.assertIsNone(w.decide(140))
+        self.offline(w, start=150, end=190)
+        action = w.decide(190)
+        self.assertEqual(action, ('client', 'desconexão confirmada'))
+        w.action_started(*action, 190)
+        w.client_started(191)
+        self.offline(w, start=200, end=230)
+        self.assertIsNone(w.decide(230))
+        self.assertTrue(w.locked)
+        self.assertEqual(len(w.actions), 1)
+        w.rearm(240)
+        self.assertFalse(w.locked)
+        self.assertFalse(w.actions)
+        self.assertFalse(w.ever_online)
 
+    def test_success_does_not_reset_attempt_budget(self):
+        w = self.make(True)
+        w.receive(report(1), 0)
+        self.offline(w, end=190)
+        w.action_started(*w.decide(190), 190)
+        w.client_started(191)
+        w.receive(report(201), 200)
+        self.assertIsNone(w.decide(200))
+        self.assertIsNone(w.incident)
+        self.offline(w, start=210, end=340)
+        self.assertIsNone(w.decide(340))
+        self.assertTrue(w.locked)
+
+    def test_closed_console_and_duplicate_frames_cannot_authorize_restart(self):
+        w = self.make(True)
+        w.receive(report(1), 0)
+        w.receive(report(2, state='offline'), 10)
+        w.receive(report(2, state='offline'), 200)
+        self.assertIsNone(w.decide(200))
+        w.closed()
+        self.assertIsNone(w.decide(201))
+        with self.assertRaises(ValueError):
+            w.action_started('pair', 'console encerrado', 201)
 
 if __name__ == '__main__':
     unittest.main()

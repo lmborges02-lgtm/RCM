@@ -22,7 +22,7 @@ from session_center import SessionCenter
 BASE = Path(__file__).resolve().parent
 CONFIG = BASE / 'config.json'
 HIDDEN = 0x08000000
-VERSION = '0.4.0'
+VERSION = '0.4.1'
 
 
 def load_config(path=CONFIG):
@@ -228,7 +228,7 @@ class App:
         saved_config = load_config()
         self.items = saved_config['clients']
         self.settings = {'restart_interval': saved_config.get('restart_interval', 60)}
-        root.title('RO Monitor • Ragnarok Online')
+        root.title(f'RO Monitor {VERSION} • Ragnarok Online')
         root.geometry(f"{min(1160, root.winfo_screenwidth() - 80)}x{min(900, root.winfo_screenheight() - 100)}")
         root.minsize(min(1000, root.winfo_screenwidth() - 60), min(690, root.winfo_screenheight() - 60))
         self.colors = {'paper': '#102126', 'surface': '#192D32', 'ink': '#E3EEF0',
@@ -240,7 +240,7 @@ class App:
         crest.pack(side='left', padx=(0, 12)); self.draw_crest(crest)
         crest.scale('all', 0, 0, .55, .55)
         title = tk.Frame(header, bg='#142E34'); title.pack(side='left')
-        tk.Label(title, text='RO Monitor', font=('Segoe UI', 23, 'bold'), bg='#142E34', fg='#FFFFFF').pack(anchor='w')
+        tk.Label(title, text=f'RO Monitor {VERSION}', font=('Segoe UI', 23, 'bold'), bg='#142E34', fg='#FFFFFF').pack(anchor='w')
         tk.Label(title, text='Ragnarok Online  /  Central de monitoramento', font=('Segoe UI', 10), bg='#142E34', fg='#BDD5D7').pack(anchor='w')
         self.phase = tk.Label(header, text='MONITOR PAUSADO', font=('Segoe UI', 10, 'bold'),
                               bg='#29454C', fg='#E4EFF1', padx=13, pady=8)
@@ -314,13 +314,9 @@ class App:
         self.summary = ttk.Label(actions, text='Pausado. Nenhum client será encerrado.', wraplength=610, style='Muted.TLabel')
         self.summary.pack(side='left', padx=12)
         settings_row = ttk.Frame(frame); settings_row.grid(row=3, column=0, sticky='ew', pady=(0, 8))
-        ttk.Label(settings_row, text='Intervalo entre reinícios:').pack(side='left', padx=(0, 8))
         self.restart_interval = tk.StringVar(value=str(self.settings['restart_interval']))
-        interval_input = ttk.Spinbox(settings_row, from_=15, to=3600, increment=15,
-                                    textvariable=self.restart_interval, width=6)
-        interval_input.pack(side='left')
-        self.edit_buttons.append(interval_input)
-        ttk.Label(settings_row, text='segundos  •  Um client por vez.', style='Muted.TLabel').pack(side='left', padx=8)
+        ttk.Label(settings_row, text='Monitor legado · somente alertas, sem encerramento automático.',
+                  style='Muted.TLabel').pack(side='left')
         capture_hint = ttk.Label(frame, text='Para detectar congelamento, valide uma região com movimento contínuo em “Testar captura”.',
                                  style='Muted.TLabel', wraplength=940)
         capture_hint.grid(row=4, column=0, sticky='w')
@@ -680,7 +676,7 @@ class App:
         self.stop.clear(); self.start_button.config(state='disabled'); self.pause_button.config(state='normal')
         self.notice_states.clear()
         for button in self.edit_buttons: button.config(state='disabled')
-        self.summary.config(text='Monitorando. Fechar o monitor interrompe as verificações.')
+        self.summary.config(text='Monitorando apenas para alertas. Os processos serão preservados.')
         self.phase.configure(text='MONITORANDO', bg='#31584B', fg='#E3F1D9')
         self.worker = threading.Thread(target=self.run, daemon=True); self.worker.start()
 
@@ -803,75 +799,16 @@ class App:
                         state['activity'] = Activity(); status(i, 'Erro — verifique o histórico')
                         state['grace'] = time.monotonic() + 90
                         self.events.put(('log', item['name'] + ': ' + str(exc)))
-                # Só uma tentativa por ciclo; pendências são reavaliadas nos ciclos seguintes.
-                # Alterna a prioridade pelos clientes há mais tempo sem tentativa.
-                proposals.sort(key=lambda p: (states[p[0]]['attempts'][-1] if states[p[0]]['attempts'] else 0, p[0]))
+                # A central legada apenas alerta. A recuperação pertence à sessão vinculada.
                 for i, proc, reason in proposals:
-                    if self.stop.is_set(): break
-                    if time.monotonic() < next_restart:
-                        status(i, f'Na fila — próximo reinício em {max(1, int(next_restart - time.monotonic()))} s'); continue
-                    state, item, target = states[i], self.items[i], targets[i]
-                    try:
-                        fresh_inventory = processes()
-                        if reason == 'desconexão persistente informada pelo OpenKore':
-                            report = read_status(item['openkore_status'])
-                            if report['state'] != 'offline' or not report['recoverable']:
-                                state['offline_since'] = None; continue
-                        if self.stop.is_set(): break
-                        if proc:
-                            fresh = [p for p in fresh_inventory if p['ProcessId'] == proc['ProcessId'] and p['CreationDate'] == proc['CreationDate'] and matches(p, target)]
-                            if not fresh: continue
-                            # Confirma que o diálogo continua presente no processo identificado.
-                            if reason == 'janela Gravity Error Handler' and proc['ProcessId'] not in crash_processes():
-                                state['crash_seen'] = None; continue
-                        else:
-                            if any(matches(p, target) for p in fresh_inventory): continue
-                            if any(str(p.get('Name', '')).lower() == Path(target['Target']).name.lower() and
-                                   (not p.get('ExecutablePath') or not p.get('CommandLine')) for p in fresh_inventory):
-                                status(i, 'Sem acesso — reinício suspenso'); continue
-                        if self.stop.is_set(): break
-                        state['attempts'].append(time.monotonic())
-                        next_restart = time.monotonic() + self.settings['restart_interval']
-                        self.events.put(('log', item['name'] + ': iniciando reinício por ' + reason))
-                        self.events.put(('notice', i, reason))
-                        if proc: terminate_checked(proc)
-                        if self.stop.is_set(): break
-                        os.startfile(item['path'])
-                        next_restart = time.monotonic() + self.settings['restart_interval']
-                        state['grace'] = time.monotonic() + 90; state['identity'] = None
-                        state['activity'] = Activity(); state['crash_seen'] = None
-                        status(i, 'Reaberto — aguardando carregamento')
-                        self.events.put(('log', item['name'] + ': reaberto por ' + reason))
-                    except Exception as exc:
-                        state['activity'] = Activity(); state['grace'] = time.monotonic() + 90
-                        status(i, 'Erro no reinício — verifique o histórico')
-                        self.events.put(('log', item['name'] + ': ' + str(exc)))
+                    state = states[i]
+                    status(i, 'Atenção · ' + reason + ' · intervenção manual')
+                    if state.get('last_alert') != reason:
+                        state['last_alert'] = reason
+                        self.events.put(('log', self.items[i]['name'] + ': ' + reason + ' · processo preservado'))
                 self.stop.wait(5)
         finally: self.events.put(('stopped',))
 
-
-def terminate_checked(proc):
-    kernel = C.WinDLL('kernel32', use_last_error=True)
-    kernel.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]; kernel.OpenProcess.restype = W.HANDLE
-    kernel.GetProcessTimes.argtypes = [W.HANDLE] + [C.POINTER(W.FILETIME)] * 4
-    kernel.TerminateProcess.argtypes = [W.HANDLE, W.UINT]
-    kernel.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
-    kernel.CloseHandle.argtypes = [W.HANDLE]
-    handle = kernel.OpenProcess(0x1000 | 0x0001 | 0x100000, False, proc['ProcessId'])
-    if not handle: raise RuntimeError('Sem permissão para encerrar o client.')
-    try:
-        created, exited, kernel_time, user_time = (W.FILETIME() for _ in range(4))
-        if not kernel.GetProcessTimes(handle, C.byref(created), C.byref(exited), C.byref(kernel_time), C.byref(user_time)):
-            raise RuntimeError('Não foi possível verificar a identidade do processo.')
-        ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
-        # PowerShell serializa DateTime como /Date(milissegundos)/.
-        import re
-        match = re.search(r'/Date\((\d+)', str(proc['CreationDate']))
-        if not match or abs((ticks - 116444736000000000) // 10000 - int(match.group(1))) > 1:
-            raise RuntimeError('A identidade do processo mudou; reinício cancelado.')
-        if not kernel.TerminateProcess(handle, 1): raise RuntimeError('Falha ao encerrar o client.')
-        if kernel.WaitForSingleObject(handle, 5000) != 0: raise RuntimeError('Client ainda encerrando; nova abertura adiada.')
-    finally: kernel.CloseHandle(handle)
 
 
 if __name__ == '__main__':

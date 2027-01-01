@@ -37,8 +37,8 @@ class RecoveryTests(unittest.TestCase):
         m.App.run(app)
         return actions
 
-    def test_offline_recovery_ignores_animated_sprites(self):
-        self.assertEqual(self.simulate(False), ['terminate', 'launch'])
+    def test_legacy_offline_only_alerts(self):
+        self.assertEqual(self.simulate(False), [])
 
     def test_reconnection_cancels_pending_recovery(self):
         self.assertEqual(self.simulate(True), [])

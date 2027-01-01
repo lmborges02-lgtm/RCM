@@ -16,6 +16,30 @@ from session_monitor import ConsoleWatch
 @unittest.skipUnless(os.name == 'nt' and os.environ.get('RO_MONITOR_UI_TESTS') == '1',
                      'Teste visual opcional para Windows')
 class SessionUITests(unittest.TestCase):
+    def test_batch_launch_uses_marked_profiles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            with patch.object(monitor, 'BASE', base), patch.object(
+                    monitor, 'load_config', return_value={'clients': [], 'restart_interval': 60}):
+                root = tk.Tk(); root.geometry('1100x750+5000+5000')
+                app = monitor.App(root)
+                center = app.session_center
+                try:
+                    profiles = [new_profile('client') for _ in range(3)]
+                    center.profiles = profiles
+                    center.refresh()
+                    center.marked = {profiles[0]['id'], profiles[2]['id']}
+                    center.recovery_spacing = 0
+                    opened = []
+                    with patch.object(center, 'launch', side_effect=lambda p: opened.append(p['id'])):
+                        center.start_batch(True)
+                        deadline = time.monotonic() + 3
+                        while len(opened) < 2 and time.monotonic() < deadline:
+                            root.update(); time.sleep(.01)
+                    self.assertEqual(opened, [profiles[0]['id'], profiles[2]['id']])
+                finally:
+                    app.close()
+
     def test_running_session_keeps_app_tick_and_displays_console(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)

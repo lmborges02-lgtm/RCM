@@ -168,6 +168,9 @@ class SessionCenter(ttk.Frame):
         self.split_args = split_args
         self.monitor_items = monitor_items
         self.sessions = {}
+        self.marked = set()
+        self.batch = []
+        self.batch_timer = None
         self.bridge = None
         self.console_handles = queue.Queue()
         self.status_events = queue.Queue()
@@ -176,7 +179,7 @@ class SessionCenter(ttk.Frame):
         self.events_to_app = queue.Queue()
         self.recoveries = {}
         self.next_recovery_at = 0
-        self.recovery_spacing = 15
+        self.recovery_spacing = 30
         self.last_monitor_refresh = 0
         self.metrics_events = queue.Queue()
         self.metrics_next = 0
@@ -222,7 +225,18 @@ class SessionCenter(ttk.Frame):
         horizontal = ttk.Scrollbar(list_area, orient='horizontal', command=self.listbox.xview)
         horizontal.grid(row=1, column=0, sticky='ew')
         self.listbox.configure(xscrollcommand=horizontal.set)
-        self.listbox.bind('<Double-1>', lambda _: self.launch())
+        self.listbox.bind('<Button-1>', self.click_profile)
+        self.listbox.bind('<Double-1>', lambda e: self.click_profile(e, double=True))
+        self.listbox.bind('<space>', self.toggle_selected_mark)
+        self.mark_all = tk.BooleanVar(self)
+        ttk.Checkbutton(sidebar, text='Marcar todos os visíveis', variable=self.mark_all,
+                        command=self.toggle_visible).pack(anchor='w', pady=(4, 0))
+        batch_bar = ttk.Frame(sidebar)
+        batch_bar.pack(fill='x', pady=(4, 0))
+        self.all_button = ttk.Button(batch_bar, text='Iniciar todos', command=self.start_batch)
+        self.all_button.pack(side='left', expand=True, fill='x')
+        self.marked_button = ttk.Button(batch_bar, command=lambda: self.start_batch(True))
+        self.marked_button.pack(side='left', expand=True, fill='x', padx=(4, 0))
         self.listbox.bind('<<ListboxSelect>>', self.select_profile_session)
         ttk.Button(sidebar, text='Abrir sessão', style='Primary.TButton', command=self.launch).pack(fill='x', pady=(8, 4))
         actions = ttk.Frame(sidebar); actions.pack(fill='x')
@@ -246,6 +260,8 @@ class SessionCenter(ttk.Frame):
         options_menu.add_command(label='Diagnóstico da sessão', command=self.show_diagnostics)
         options_menu.add_command(label='Pausar / retomar recuperação', command=self.toggle_current_watch)
         options_menu.add_command(label='Encerrar sessão', command=self.stop_selected)
+        options_menu.add_separator()
+        options_menu.add_command(label='Encerrar todos os processos', command=self.stop_all)
         options.configure(menu=options_menu); options.pack(side='left', padx=6)
         self.resource_label = ttk.Label(bar, text='CPU —  ·  RAM —', style='Muted.TLabel')
         self.resource_label.pack(side='right', padx=4)
@@ -287,12 +303,15 @@ class SessionCenter(ttk.Frame):
         selected_id = selected['id'] if selected else None
         query = self.search.get().strip().casefold()
         self.visible_profiles = [p for p in self.profiles if query in p['name'].casefold()]
+        self.marked.intersection_update(p['id'] for p in self.profiles)
+        self.update_batch_buttons()
         self.listbox.delete(0, 'end')
         for index, p in enumerate(self.visible_profiles):
             session = self.sessions.get(p['id'])
             running = session and session['proc'].poll() is None
             mark = '●' if running else '○'
-            self.listbox.insert('end', f"{mark} {p['name']}")
+            check = '☑' if p['id'] in self.marked else '☐'
+            self.listbox.insert('end', f"{check}  {mark} {p['name']}")
             if running: self.listbox.itemconfigure(index, foreground='#70D5B9')
             if p['id'] == selected_id: self.listbox.selection_set(index)
 
@@ -421,11 +440,15 @@ class SessionCenter(ttk.Frame):
             q['window_fraction'] = p.get('window_fraction', 1.0)
             try:
                 off, inactive = int(offline.get()), int(idle.get())
-                if not 15 <= off <= 600 or not 60 <= inactive <= 3600: raise ValueError()
+                if not 120 <= off <= 600 or not 60 <= inactive <= 3600: raise ValueError()
             except ValueError:
-                messagebox.showerror('Monitoramento', 'Offline: 15–600 s. Inatividade: 60–3600 s.', parent=dialog); return
+                messagebox.showerror('Monitoramento', 'Offline: 120–600 s. Silêncio: 60–3600 s.', parent=dialog); return
             q['monitor_offline_seconds'], q['monitor_idle_seconds'] = off, inactive
-            q['monitor_recover_idle'] = recover_idle.get()
+            if auto_recover.get() and not p.get('monitor_auto_recover', False):
+                if not messagebox.askyesno('Recuperação automática',
+                        'Após uma desconexão confirmada por pelo menos 120 s, o client poderá ser encerrado '
+                        'e reaberto uma vez. Habilitar?', parent=dialog, default='no'): return
+            q['monitor_auto_recover'] = auto_recover.get()
             q['minimize_after_load'] = minimize_after_load.get()
             q['monitor_profile_plugins'] = profile_plugins.get()
             if q['kind'] == 'client' and kore_shortcut.get().strip():
@@ -439,16 +462,16 @@ class SessionCenter(ttk.Frame):
                 messagebox.showerror('Perfil', 'Pasta de trabalho não encontrada.', parent=dialog); return
             updated = [q if item['id'] == q['id'] else item for item in self.profiles] if existing else self.profiles + [q]
             if self.persist(updated): dialog.destroy()
-        offline = tk.StringVar(value=str(p.get('monitor_offline_seconds', 45)))
+        offline = tk.StringVar(value=str(int(profile_config(p).offline)))
         idle = tk.StringVar(value=str(p.get('monitor_idle_seconds', 300)))
         ttk.Label(panel, text='Tolerância offline (s)').grid(row=10, column=0, sticky='w', pady=5)
-        ttk.Spinbox(panel, from_=15, to=600, textvariable=offline, width=10).grid(row=10, column=1, sticky='w')
-        ttk.Label(panel, text='Inatividade no console (s)').grid(row=11, column=0, sticky='w', pady=5)
+        ttk.Spinbox(panel, from_=120, to=600, textvariable=offline, width=10).grid(row=10, column=1, sticky='w')
+        ttk.Label(panel, text='Aviso de silêncio no console (s)').grid(row=11, column=0, sticky='w', pady=5)
         ttk.Spinbox(panel, from_=60, to=3600, textvariable=idle, width=10).grid(row=11, column=1, sticky='w')
-        recover_idle = tk.BooleanVar(value=p.get('monitor_recover_idle', True))
+        auto_recover = tk.BooleanVar(value=p.get('monitor_auto_recover', False))
         profile_plugins = tk.BooleanVar(value=p.get('monitor_profile_plugins', False))
         minimize_after_load = tk.BooleanVar(value=p.get('minimize_after_load', True))
-        ttk.Checkbutton(panel, text='Recuperar por inatividade do console', variable=recover_idle).grid(
+        ttk.Checkbutton(panel, text='Recuperar client após desconexão confirmada (pode encerrá-lo)', variable=auto_recover).grid(
             row=12, column=0, columnspan=3, sticky='w', pady=4)
         ttk.Checkbutton(panel, text='Medir memória ao carregar plugins na próxima abertura',
                         variable=profile_plugins).grid(row=13, column=0, columnspan=3, sticky='w', pady=4)
@@ -482,14 +505,105 @@ class SessionCenter(ttk.Frame):
                 self.hint.configure(text=f'{len(additions)} perfil(is) importado(s).')
         else: self.hint.configure(text='Nenhum client novo para importar.')
 
-    def launch(self):
-        p = self.selected()
+    def update_batch_buttons(self):
+        visible = {p['id'] for p in self.visible_profiles}
+        self.mark_all.set(bool(visible) and visible <= self.marked)
+        busy = self.batch_timer is not None
+        self.all_button.configure(text='Cancelar fila' if busy else 'Iniciar todos',
+                                  state='normal' if busy or self.profiles else 'disabled')
+        self.marked_button.configure(text=f'Iniciar marcados ({len(self.marked)})',
+                                     state='normal' if self.marked and not busy else 'disabled')
+
+    def toggle_visible(self):
+        ids = {p['id'] for p in self.visible_profiles}
+        if self.mark_all.get(): self.marked.update(ids)
+        else: self.marked.difference_update(ids)
+        self.refresh_marks()
+
+    def refresh_marks(self):
+        top = self.listbox.yview()[0]
+        self.refresh()
+        self.listbox.yview_moveto(top)
+
+    def toggle_selected_mark(self, event=None):
+        profile = self.selected()
+        if profile:
+            self.marked.symmetric_difference_update({profile['id']})
+            self.refresh_marks()
+        return 'break'
+
+    def click_profile(self, event, double=False):
+        index = self.listbox.nearest(event.y)
+        box = self.listbox.bbox(index) if index >= 0 else None
+        if not box or not box[1] <= event.y < box[1] + box[3]: return 'break'
+        if event.x < box[0] + box[3]:
+            if not double:
+                self.marked.symmetric_difference_update({self.visible_profiles[index]['id']})
+                self.refresh_marks()
+            return 'break'
+        if double:
+            self.launch()
+            return 'break'
+
+    def start_batch(self, marked_only=False):
+        if self.batch_timer is not None:
+            self.cancel_batch()
+            return
+        self.batch = [p['id'] for p in self.profiles
+                      if not marked_only or p['id'] in self.marked]
+        self.batch_timer = self.after_idle(self.launch_next)
+        self.update_batch_buttons()
+
+    def cancel_batch(self):
+        if self.batch_timer is not None:
+            self.after_cancel(self.batch_timer)
+        self.batch_timer = None
+        self.batch.clear()
+        self.update_batch_buttons()
+
+    def client_delay_ms(self):
+        if self.recoveries:
+            return 500
+        remaining = self.next_recovery_at - time.monotonic()
+        return max(0, int(remaining * 1000) + 1)
+
+    def client_started_at(self):
+        self.next_recovery_at = time.monotonic() + self.recovery_spacing
+
+    def launch_next(self):
+        if self.closed: return
+        delay = self.client_delay_ms()
+        if delay:
+            self.batch_timer = self.after(delay, self.launch_next)
+            return
+        try:
+            while self.batch:
+                ident = self.batch.pop(0)
+                if ident in self.sessions or ident + ':kore' in self.sessions: continue
+                profile = next((p for p in self.profiles if p['id'] == ident), None)
+                if profile:
+                    self.launch(profile)
+                    break
+        finally:
+            self.batch_timer = self.after(self.recovery_spacing * 1000, self.launch_next) if self.batch and not self.closed else None
+            if not self.closed: self.update_batch_buttons()
+
+    def launch(self, p=None):
+        if p is None: p = self.selected()
         if not p: return
         ident = p['id']
         if p['kind'] == 'client' and not p.get('kore_shortcut'):
             messagebox.showinfo('Monitoramento', 'Vincule um perfil do GordoKore em Editar perfil antes de iniciar o client.', parent=self)
             return
         if ident not in self.sessions and p['kind'] == 'client' and p.get('kore_shortcut'):
+            delay = self.client_delay_ms()
+            if delay:
+                if ident not in self.batch:
+                    self.batch.append(ident)
+                if self.batch_timer is None:
+                    self.batch_timer = self.after(delay, self.launch_next)
+                self.update_batch_buttons()
+                return
             try:
                 command = prepare_kore_command(kore_command(p['kore_shortcut'], p.get('kore_profile', '')), self.path.parent)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -509,7 +623,7 @@ class SessionCenter(ttk.Frame):
                 self.sessions[ident]['group'] = ident
                 self.sessions[ident]['console_id'] = console_id
                 self.sessions[ident]['watch'] = ConsoleWatch(
-                    time.monotonic(), profile_config(p), recover_idle=p.get('monitor_recover_idle', True))
+                    time.monotonic(), profile_config(p), auto_recover=p.get('monitor_auto_recover', False) is True)
                 self.sessions[ident]['startup_minimizer'] = StartupMinimizer(p.get('minimize_after_load', True))
                 self.present_sessions()
             else:
@@ -579,6 +693,7 @@ class SessionCenter(ttk.Frame):
                 proc = subprocess.Popen(argv, cwd=cwd, creationflags=subprocess.CREATE_NEW_CONSOLE)
             else:
                 proc = subprocess.Popen(argv, cwd=cwd)
+                self.client_started_at()
         except (OSError, ValueError) as exc:
             messagebox.showerror('Falha ao abrir', str(exc), parent=self); return False
         page = ttk.Frame(self.tabs)
@@ -770,6 +885,8 @@ class SessionCenter(ttk.Frame):
                     console=self.metrics.get(console_id), state=report.get('state', 'unknown'),
                     phase=report.get('phase'), detail=watch.detail if watch else None,
                     plugins=report.get('plugins', []), plugin_load_bytes=report.get('plugin_memory'),
+                    task_timeouts={k: report.get(k, 0) for k in ('teleport_timeouts', 'move_timeouts')},
+                    error_sources=report.get('error_sources', ''),
                     plugin_profile_unavailable=bool(report.get('plugin_profile_unavailable')),
                     timeline=list(session.get('timeline', [])),
                     history=[dict(time=time.time() - (time.monotonic() - t), component=i, **v)
@@ -828,6 +945,10 @@ class SessionCenter(ttk.Frame):
             lines.append('Medição de plugins indisponível neste Perl.')
         else:
             lines.append('Para medir a carga dos plugins, habilite a opção no perfil e reabra a sessão.')
+        tasks = data['task_timeouts']
+        lines.append(f"\nTempos excedidos · teleporte: {tasks['teleport_timeouts']} · movimento: {tasks['move_timeouts']}")
+        if data['error_sources']:
+            lines.append('Origens recentes de erros: ' + str(data['error_sources'])[:400])
         lines.append('\nLinha do tempo:')
         lines.extend(data['timeline'] or ['Sem eventos registrados nesta sessão.'])
         body.insert('end', '\n'.join(lines)); body.configure(state='disabled')
@@ -862,44 +983,49 @@ class SessionCenter(ttk.Frame):
             watch = client.get('watch') if client else None
             if not watch: continue
             if report is None: watch.closed()
-            else: watch.receive(report, stamp)
+            else:
+                previous = watch.report or {}
+                watch.receive(report, stamp)
+                if watch.report is report:
+                    for key, label in (('teleport_timeouts', 'teleporte'), ('move_timeouts', 'movimento')):
+                        total, old = report.get(key, 0), previous.get(key, 0)
+                        if type(total) is int and type(old) is int and total > old:
+                            counters = client.setdefault('task_alerts', {})
+                            last, count = counters.get(key, (float('-inf'), 0))
+                            count += total - old
+                            if stamp - last >= 60:
+                                self.log_monitor(client, f'Tempo limite de {label}: +{count} (total do console: {total})')
+                                last, count = stamp, 0
+                            counters[key] = (last, count)
 
-        # Apenas uma recuperação por vez reduz picos durante a inicialização.
+        # Recuperações automáticas nunca encerram o console.
         for ident, job in list(self.recoveries.items()):
             client = self.sessions.get(ident)
-            console = self.sessions.get(job['console_id'])
-            if not client or not console:
+            if not client:
                 self.recoveries.pop(ident, None); continue
             watch = client['watch']
-            targets = [client, console] if job['action'] == 'pair' else [client]
-            if any(s['proc'].poll() is None for s in targets):
+            if client['proc'].poll() is None:
                 if now < job['deadline']: continue
-                for target in targets: target.pop('recovering', None)
-                watch.failed('Falha ao encerrar processo · intervenção necessária')
+                client.pop('recovering', None)
+                watch.failed('Processo ainda ativo · intervenção manual necessária')
                 self.recoveries.pop(ident, None)
                 self.log_monitor(client, watch.detail)
                 continue
             try:
-                if job['action'] == 'pair':
-                    self.close_console_job(console)
-                    spec = console['launch_spec']
-                    proc, job_handle, token = self.spawn_console(job['console_id'], spec['argv'],
-                                                                 spec['cwd'], spec['env'], console['name'])
-                    console.update(proc=proc, job=job_handle, bridge_token=token)
-                    console.pop('recovering', None)
-                    watch.reset_console(now)
                 spec = client['launch_spec']
                 client['proc'] = subprocess.Popen(spec['argv'], cwd=spec['cwd'])
                 client.pop('recovering', None)
                 client['hwnd'] = None
                 client['next_find'] = 0
-                if job['action'] == 'client': watch.client_started(now)
-                self.log_monitor(client, 'Processos reabertos' if job['action'] == 'pair' else 'Client reaberto em janela independente')
+                watch.client_started(now)
+                self.client_started_at()
+                self.log_monitor(client, 'Client reaberto após desconexão confirmada')
             except (OSError, ValueError, RuntimeError) as exc:
-                for target in targets: target.pop('recovering', None)
+                client.pop('recovering', None)
                 watch.failed('Falha ao reiniciar · ' + str(exc))
                 self.log_monitor(client, watch.detail)
             self.recoveries.pop(ident, None)
+
 
         for ident, client in list(self.sessions.items()):
             watch = client.get('watch')
@@ -907,17 +1033,18 @@ class SessionCenter(ttk.Frame):
             action = watch.decide(now)
             if not action or self.recoveries or now < self.next_recovery_at: continue
             kind, reason = action
+            if kind != 'client' or not watch.can_restart_client(now): continue
             console_id = client['console_id']
             console = self.sessions.get(console_id)
             if not console:
                 watch.failed('Console vinculado indisponível'); continue
+            if console['proc'].poll() is not None: continue
             watch.action_started(kind, reason, now)
-            targets = [client, console] if kind == 'pair' else [client]
+            targets = [client]
             try:
                 for target in targets:
                     target['recovering'] = True
-                    if target is console: self.close_console_job(target)
-                    elif target['proc'].poll() is None: target['proc'].terminate()
+                    if target['proc'].poll() is None: target['proc'].terminate()
                 self.recoveries[ident] = dict(action=kind, console_id=console_id, deadline=now + 10)
                 self.next_recovery_at = now + self.recovery_spacing
                 self.log_monitor(client, f'Reinício de {"console e client" if kind == "pair" else "client"} por {reason}')
@@ -980,8 +1107,16 @@ class SessionCenter(ttk.Frame):
         if not session or not session.get('watch'): return
         watch = session['watch']
         if watch.pending: return
-        if watch.locked: watch.paused = True
-        watch.pause(time.monotonic())
+        if watch.locked:
+            if watch.console_closed:
+                messagebox.showinfo('Monitoramento', 'O console encerrou. Abra uma nova sessão manualmente.', parent=self)
+                return
+            if not messagebox.askyesno('Rearmar recuperação',
+                    'Rearmar permite mais uma tentativa automática se a opção estiver habilitada. Continuar?',
+                    parent=self, default='no'): return
+            watch.rearm(time.monotonic())
+        else:
+            watch.pause(time.monotonic())
         self.last_monitor_refresh = 0
 
     def toggle_current_watch(self):
@@ -1055,6 +1190,21 @@ class SessionCenter(ttk.Frame):
     def detach_selected(self):
         self.focus_selected()
 
+    def stop_all(self):
+        title = 'Encerrar todos os processos'
+        if not self.sessions and not self.batch:
+            messagebox.showinfo(title, 'Nenhuma sessão aberta nesta central.', parent=self)
+            return
+        if not messagebox.askyesno(title,
+                'Encerrar todos os consoles e clientes desta central e cancelar a fila de abertura e as recuperações pendentes?\n\n'
+                'O RCM continuará aberto. Dados não salvos podem ser perdidos.',
+                parent=self, default='no', icon='warning'):
+            return
+        self.cancel_batch()
+        self.recoveries.clear()
+        for ident in list(self.sessions):
+            self.finish(ident)
+
     def stop_selected(self):
         ident, s = self.current()
         if not s: return
@@ -1078,6 +1228,7 @@ class SessionCenter(ttk.Frame):
         return True
 
     def shutdown(self):
+        self.cancel_batch()
         if self.recoveries:
             messagebox.showinfo('Fechar RO Monitor', 'Aguarde a recuperação em andamento terminar.', parent=self)
             return False
